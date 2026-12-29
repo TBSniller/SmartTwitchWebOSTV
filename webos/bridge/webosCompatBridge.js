@@ -3414,140 +3414,54 @@
         backAliasDispatching = true;
         try { w.dispatchEvent(back); } finally { backAliasDispatching = false; }
     }
-    // main.js keeps its update functions private. Reuse its dialog, navigation and changelog.
+    // The hosted app owns its update dialog. Supply only the local IPK state and launch target.
     function initIpkUpdates() {
-        var dialog = w.document.getElementById('update_dialog');
-        var text = w.document.getElementById('update_dialog_text');
-        var button = w.document.getElementById('update_dialog_upbutton');
-        var label = w.document.getElementById('label_update');
-        var about = w.document.getElementById('dialog_about_text');
-        var changelog = w.document.getElementById('dialog_changelod_text');
         var dev = FORK_RELEASE_URL.indexOf('/dev/') !== -1;
         var minimum = dev ? MIN_IPK_VERSION.dev : MIN_IPK_VERSION.release;
         var appId = 'com.tbsniller.smarttwitchwebostv' + (dev ? '.dev' : '');
         var runningId = getWebOsAppId();
-        var Observer = w.MutationObserver || w.WebKitMutationObserver;
-        if (!dialog || !button || !text || !Observer || (runningId && runningId !== appId)) return;
+        if (runningId && runningId !== appId) return;
         var version = /[?&]sttv_ipk=(\d+\.\d+\.\d+)(?:&|$)/.exec(w.location.search);
         var installed = version ? version[1] : '';
-        var checking = false;
-        var showBadge = true;
-        var startupNotice = '1';
-        var message = '';
-        var title = 'SmartTwitchWebOSTV · IPK ';
-        var change = w.document.createElement('div');
-        change.textContent = 'webOS · Fixed a bug that hid chat after a few minutes of streaming.';
         function ipkName(value) {
             return dev ? value.replace(/^0\.0\./, 'dev-') : value;
         }
-        function notifyOnce() {
-            // Main_checkVersion creates this element after the screen's key handlers are installed.
-            if (!startupNotice || startupNotice === '3' || !w.document.getElementById('about_runningtime')) return;
-            var blocker = w.document.querySelector('#welcome_dialog:not(.hide), #dialog_accessibility:not(.hide)');
-            if (blocker) {
-                observer.observe(blocker, {attributes: true, attributeFilter: ['class']});
-                return;
-            }
-            var mode = startupNotice;
-            startupNotice = null;
-            if (mode === '1' && !isTextInputActive()) {
-                // Use upstream's U shortcut so it owns focus, Back and the changelog.
-                var key = createSyntheticKeyEvent('keydown', 85);
-                if (key) w.document.body.dispatchEvent(key);
-                if (!dialog.classList.contains('hide')) return;
-            }
-            // Toast preference, or a startup screen without an update shortcut.
-            var toast = w.document.createElement('div');
-            toast.setAttribute('role', 'status');
-            toast.className = 'dialogs strokedeline';
-            toast.style.cssText = 'bottom:8vh;z-index:101;font-size:3vh;pointer-events:none';
-            toast.textContent = 'SmartTwitchWebOSTV · IPK ' + ipkName(minimum) + ' required';
-            w.document.body.appendChild(toast);
-            w.setTimeout(function () { if (toast.parentNode) toast.parentNode.removeChild(toast); }, 3000);
-        }
-        function render() {
-            var update = installed && newerIpk(minimum, installed);
-            var info = title + ipkName(installed || '?');
-            if (changelog && changelog.firstElementChild && !change.parentNode) {
-                changelog.insertBefore(change, changelog.firstElementChild.nextSibling);
-            }
-            if (about) {
-                for (var node = about.firstChild; node; node = node.nextSibling) {
-                    if (node.nodeType !== 3) continue;
-                    if (/^Apk: /.test(node.data) || node.data.indexOf(title + '?') === 0) {
-                        node.data = node.data.replace(/^Apk: \S+/, info).replace(title + '?', info);
+        var target = {id: 'org.webosbrew.hbchannel'};
+        if (dev) target = {id: 'com.webos.app.browser', params: {target: 'https://github.com/TBSniller/SmartTwitchWebOSTV/releases/tag/' + ipkName(minimum)}};
+        var checking = false;
+        var ipk = {
+            change: {title: 'SmartTwitchWebOSTV', changes: ['Fixed a bug that hid chat after a few minutes of streaming.']},
+            action: dev ? 'GitHub' : 'Homebrew Channel',
+            check: function (done) {
+                if (installed) return complete(done);
+                if (checking) return;
+                checking = true;
+                // Older wrappers do not pass their local appinfo.json version.
+                requestUpdateService('org.webosbrew.hbchannel.service/getAppInfo', {id: appId}, function (result) {
+                    var info = result && result.appInfo;
+                    if (info && info.id === appId && typeof info.version === 'string' && /^\d+\.\d+\.\d+$/.test(info.version)) {
+                        installed = info.version;
                     }
-                }
+                    checking = false;
+                    complete(done);
+                });
+            },
+            open: function (warn) {
+                requestUpdateService('com.webos.applicationManager/launch', target, function (result) {
+                    if (!result) warn(dev ? target.params.target : 'Open Homebrew Channel manually', 5000);
+                });
             }
-            if (label && showBadge) {
-                label.textContent = update ? 'IPK ' + ipkName(minimum) + ' required' : '';
-                label.style.color = '#FF2828';
-            }
-            if (dialog.classList.contains('hide')) {
-                if (update && showBadge) notifyOnce();
-                return;
-            }
-            var status = message;
-            if (checking) status = 'Checking IPK…';
-            else if (!installed) status = 'Installed version unknown';
-            else if (!status) status = update ? 'Update required' : 'IPK is compatible';
-            var details = info + (update ? ' → ' + ipkName(minimum) : '') + '\n' + status + '\n\n' + change.textContent;
-            var action = update ? (dev ? 'GitHub' : 'Homebrew Channel') : 'OK';
-            if (!installed) action = 'Retry';
-            text.style.whiteSpace = 'pre-line';
-            if (text.textContent !== details) text.textContent = details;
-            if (button.textContent !== action) button.textContent = action;
+        };
+        function complete(done) {
+            ipk.known = !!installed;
+            ipk.required = ipk.known && newerIpk(minimum, installed);
+            ipk.title = 'SmartTwitchWebOSTV · IPK ' + ipkName(installed || '?');
+            ipk.notice = ipk.known ? 'IPK ' + ipkName(installed) + ' is compatible' : 'Installed version unknown';
+            if (ipk.required) ipk.notice = 'IPK update available · ' + ipkName(installed) + ' → ' + ipkName(minimum);
+            ipk.change.title = ipk.required ? 'SmartTwitchWebOSTV' : 'SmartTwitchWebOSTV · ' + ipk.notice;
+            done();
         }
-        function check() {
-            message = '';
-            if (installed || checking) return render();
-            checking = true;
-            render();
-            // Older wrappers (including dev-7) do not pass their local appinfo.json version.
-            requestUpdateService('org.webosbrew.hbchannel.service/getAppInfo', {id: appId}, function (result) {
-                var info = result && result.appInfo;
-                if (info && info.id === appId && typeof info.version === 'string' && /^\d+\.\d+\.\d+$/.test(info.version)) {
-                    installed = info.version;
-                }
-                checking = false;
-                render();
-            });
-        }
-        function activate(event) {
-            if (dialog.classList.contains('hide')) return;
-            if (event.type === 'keydown' && (event.keyCode !== 13 || !button.classList.contains('button_dialog_focused'))) return;
-            event.stopImmediatePropagation();
-            event.preventDefault();
-            if (checking || event.repeat) return;
-            if (!installed) return check();
-            if (!newerIpk(minimum, installed)) return dispatchUpdateBack();
-            var target = {id: 'org.webosbrew.hbchannel'};
-            if (dev) target = {id: 'com.webos.app.browser', params: {target: 'https://github.com/TBSniller/SmartTwitchWebOSTV/releases/tag/' + ipkName(minimum)}};
-            requestUpdateService('com.webos.applicationManager/launch', target, function (result) {
-                if (!result) {
-                    message = dev ? target.params.target : 'Open Homebrew Channel manually';
-                    render();
-                }
-            });
-        }
-        var observer = new Observer(render);
-        observer.observe(text, {childList: true});
-        observer.observe(button, {childList: true});
-        if (about) observer.observe(about, {childList: true});
-        if (changelog) observer.observe(changelog, {childList: true});
-        new Observer(function () {
-            if (dialog.classList.contains('hide')) return;
-            startupNotice = null;
-            showBadge = true;
-            check();
-        }).observe(dialog, {attributes: true, attributeFilter: ['class']});
-        w.addEventListener('keydown', activate, true);
-        button.addEventListener('click', activate, true);
-        try {
-            showBadge = w.localStorage.getItem('update_background') !== '2';
-            startupNotice = w.localStorage.getItem('update_show') || '1';
-        } catch (e) {}
-        check();
+        w.Android.webOSIPK = ipk;
     }
     function forceHideBrowserFallbackUi() {
         var ids = ['player_embed_clicks', 'twitch-embed', 'clip_embed', 'scene2_click'];

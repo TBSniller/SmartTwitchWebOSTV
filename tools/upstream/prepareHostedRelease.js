@@ -125,6 +125,57 @@ function adaptBridgeForChannel(stagedBridgePath, channel) {
     fs.writeFileSync(stagedBridgePath, bridge);
 }
 
+// The updater is private to the upstream IIFE. Bind the IPK data at its named
+// entry points before minification, leaving the original dialog and controls intact.
+function prepareHostedApp(stagedChannelDir) {
+    const dir = path.join(stagedChannelDir, 'githubio/js');
+    let source = fs.readFileSync(path.join(dir, 'main_uncompressed.js'), 'utf8');
+    function hook(anchor, replacement) {
+        if (source.split(anchor).length !== 2) throw new Error('Expected one upstream update hook at ' + anchor);
+        source = source.replace(anchor, replacement);
+    }
+
+    hook('var checkUpdates = true;', `$&
+        var webOSIPK = root.Android && root.Android.webOSIPK;
+        if (webOSIPK) version.changelog.unshift(webOSIPK.change);
+    `);
+    hook('Main_checkVersion();', 'if (webOSIPK) webOSIPK.check(ipkChecked); else $&');
+    hook('function Main_CheckUpdate(forceUpdate) {', `
+        function ipkChecked() {
+            // A manual check can finish after the user has already closed the dialog.
+            var manual = Main_Ischecking;
+            Main_Ischecking = false;
+            Main_checkVersion(manual);
+            if (manual && Main_isUpdateDialogVisible()) {
+                Main_UpdateDialogTitle();
+                Main_UpdateDialogSetTitle();
+            }
+        }
+        $&
+        if (webOSIPK) return forceUpdate && webOSIPK.check(ipkChecked);
+    `);
+    hook('var needUpdate = Main_needUpdate(Main_IsOn_OSInterfaceVersion);', `
+        var needUpdate = webOSIPK ? webOSIPK.required && !skipCheck : Main_needUpdate(Main_IsOn_OSInterfaceVersion);
+        if (webOSIPK) {
+            Main_versionTag = Main_versionTag.replace('Apk: ' + Main_IsOn_OSInterfaceVersion, webOSIPK.title);
+            STR_UPDATE_AVAILABLE = webOSIPK.notice;
+            STR_UPDATE = webOSIPK.action;
+            STR_UPDATE_CHECK = webOSIPK.known ? 'OK' : 'Retry';
+            Main_HasUpdate = webOSIPK.required;
+        }
+    `);
+    hook('OSInterface_showToast(updateString);', 'if (webOSIPK) Main_PlayMainShowWarning(updateString, 3000); else $&');
+    hook('if (Main_HasUpdate) {', `
+        if (webOSIPK && webOSIPK.required) return webOSIPK.open(Main_PlayMainShowWarning);
+        if (webOSIPK && webOSIPK.known) return Main_HideUpdateDialog();
+        $&`);
+
+    const result = require('uglify-js').minify(source, {compress: {arrows: false}, mangle: {toplevel: true, eval: true}});
+    if (result.error) throw result.error;
+    fs.writeFileSync(path.join(dir, 'main.js'), result.code);
+    return createHash('sha256').update(result.code).digest('hex').slice(0, 12);
+}
+
 function buildArtifact(outputRoot, channel) {
     const stagedChannelDir = path.join(outputRoot, channel);
     const stagedBridgePath = path.join(stagedChannelDir, 'githubio', 'js', 'webosCompatBridge.js');
@@ -136,6 +187,7 @@ function buildArtifact(outputRoot, channel) {
     fs.mkdirSync(path.dirname(stagedBridgePath), {recursive: true});
     fs.copyFileSync(bridgeSource, stagedBridgePath);
     adaptBridgeForChannel(stagedBridgePath, channel);
+    const bundleId = prepareHostedApp(stagedChannelDir);
 
     let html = fs.readFileSync(stagedIndexPath, 'utf8');
     html = html.replace(anyBridgeTagRegex, '');
@@ -150,7 +202,7 @@ function buildArtifact(outputRoot, channel) {
     // The IPK minimum can change independently of the upstream WebTag.
     const bridgeId = createHash('sha256').update(fs.readFileSync(stagedBridgePath)).digest('hex').slice(0, 12);
     const bridgeTag = `<script id="sttv_bridge" data-android-version="${androidVersion}" src="githubio/js/webosCompatBridge.js?v=${bridgeId}"></script>`;
-    html = html.replace(mainScriptRegex, bridgeTag + '$&');
+    html = html.replace(mainScriptRegex, tag => bridgeTag + tag.replace(/main\.js(?:\?[^'"]*)?/, 'main.js?v=' + bundleId));
     fs.writeFileSync(stagedIndexPath, html);
 
     return {
