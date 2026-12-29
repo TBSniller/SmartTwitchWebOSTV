@@ -79,13 +79,14 @@ Use this when upstream Android behavior changes may affect webOS bridge compatib
 ## 4) Sync Automation
 
 Workflow: `.github/workflows/sync-upstream-release.yml`
-- Triggers: manual, scheduled, and push to `dev/webos-wrapper-cleanup`.
+- Scheduled daily. For manual runs, select `master`.
 - Runs `npm run sync:upstream:release`.
-- Opens PR only when tracked sync outputs changed:
+- Opens or updates one PR targeting `dev/publish-pages` only when tracked sync outputs change.
   - `release/`
   - `tools/upstream/state/smarttwitchtv-head.sha`
   - `tools/upstream/state/smarttwitchtv-release-tree.sha`
 - Does not sync `.ai_context/android_upstream/` in CI.
+- Test `/dev/` on a TV before promoting the changes to `master` in a separate PR.
 
 ## Related Docs
 - Build/deploy/release operations: `docs/WEBOS_DEPLOYMENT.md`
