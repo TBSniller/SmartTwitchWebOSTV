@@ -3423,10 +3423,9 @@
         var checking = false;
         var showBadge = true;
         var message = '';
-        var de = /^de/i.test(w.navigator && w.navigator.language);
         var title = 'SmartTwitchWebOSTV · IPK ';
         var change = w.document.createElement('div');
-        change.textContent = 'webOS · ' + (de ? 'Der Chat verschwindet beim Streamen nicht mehr nach wenigen Minuten.' : 'Fixed chat disappearing after a few minutes of streaming.');
+        change.textContent = 'webOS · Fixed a bug that hid chat after a few minutes of streaming.';
         function ipkName(value) {
             return dev ? value.replace(/^0\.0\./, 'dev-') : value;
         }
@@ -3445,18 +3444,17 @@
                 }
             }
             if (label && showBadge) {
-                label.textContent = update ? 'IPK ' + ipkName(minimum) + (de ? ' erforderlich' : ' required') : '';
+                label.textContent = update ? 'IPK ' + ipkName(minimum) + ' required' : '';
                 label.style.color = '#FF2828';
             }
             if (dialog.classList.contains('hide')) return;
             var status = message;
-            if (checking) status = de ? 'Prüfe IPK …' : 'Checking IPK …';
-            else if (!status && !installed) status = de ? 'Installierte Version unbekannt' : 'Installed version unknown';
-            else if (!status && !update) status = de ? 'IPK ist kompatibel' : 'IPK is compatible';
-            else if (!status) status = de ? 'Update erforderlich' : 'Update required';
+            if (checking) status = 'Checking IPK…';
+            else if (!installed) status = 'Installed version unknown';
+            else if (!status) status = update ? 'Update required' : 'IPK is compatible';
             var details = info + (update ? ' → ' + ipkName(minimum) : '') + '\n' + status + '\n\n' + change.textContent;
             var action = update ? (dev ? 'GitHub' : 'Homebrew Channel') : 'OK';
-            if (!installed) action = de ? 'Erneut prüfen' : 'Retry';
+            if (!installed) action = 'Retry';
             text.style.whiteSpace = 'pre-line';
             if (text.textContent !== details) text.textContent = details;
             if (button.textContent !== action) button.textContent = action;
@@ -3484,15 +3482,18 @@
             if (checking || event.repeat) return;
             if (!installed) return check();
             if (!newerIpk(minimum, installed)) {
+                // Close through the upstream window handler without forwarding Back to the underlying screen.
                 var back = createSyntheticKeyEvent('keydown', BACK_DISPATCH_KEY);
-                if (back) dialog.dispatchEvent(back);
+                if (!back) return;
+                backAliasDispatching = true;
+                try { w.dispatchEvent(back); } finally { backAliasDispatching = false; }
                 return;
             }
             var target = {id: 'org.webosbrew.hbchannel'};
             if (dev) target = {id: 'com.webos.app.browser', params: {target: 'https://github.com/TBSniller/SmartTwitchWebOSTV/releases/tag/' + ipkName(minimum)}};
             requestUpdateService('com.webos.applicationManager/launch', target, function (result) {
                 if (!result) {
-                    message = dev ? target.params.target : (de ? 'Homebrew Channel bitte manuell öffnen' : 'Open Homebrew Channel manually');
+                    message = dev ? target.params.target : 'Open Homebrew Channel manually';
                     render();
                 }
             });

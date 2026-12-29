@@ -1,3 +1,4 @@
+const {createHash} = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -146,7 +147,9 @@ function buildArtifact(outputRoot, channel) {
     const version = JSON.parse(fs.readFileSync(path.join(stagedChannelDir, 'githubio/version/version.json'), 'utf8'));
     const androidVersion = version.VersionBase + '.' + version.publishVersionCode;
     if (!/^\d+\.\d+\.\d+$/.test(androidVersion)) throw new Error('Invalid upstream Android version');
-    const bridgeTag = '<script id="sttv_bridge" data-android-version="' + androidVersion + '" src="githubio/js/webosCompatBridge.js"></script>';
+    // The IPK minimum can change independently of the upstream WebTag.
+    const bridgeId = createHash('sha256').update(fs.readFileSync(stagedBridgePath)).digest('hex').slice(0, 12);
+    const bridgeTag = `<script id="sttv_bridge" data-android-version="${androidVersion}" src="githubio/js/webosCompatBridge.js?v=${bridgeId}"></script>`;
     html = html.replace(mainScriptRegex, bridgeTag + '$&');
     fs.writeFileSync(stagedIndexPath, html);
 
