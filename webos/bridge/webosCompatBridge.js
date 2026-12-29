@@ -140,6 +140,8 @@
     var FORK_BASE_URL = (w.location && w.location.origin ? w.location.origin : 'https://tbsniller.github.io') + detectRepoBasePath();
     var FORK_RELEASE_URL = FORK_BASE_URL + '/release/index.html';
     var FORK_VERSION_URL = FORK_BASE_URL + '/release/githubio/version/version.json';
+    // Raise a channel's minimum only after publishing the required IPK.
+    var MIN_IPK_VERSION = {release: '1.1.0', dev: '0.0.7'};
     // --- Multi-stream warning state ---
     var multiWarnShown = false;       // Whether multi-stream rejection notice was shown.
     var secondaryWarnAt = 0;          // Timestamp of last secondary stream warning.
@@ -577,7 +579,7 @@
 
         var deviceInfo = cachedDeviceInfo;
         var sdk = parseInt(deviceInfo.platformVersionMajor || 0, 10) || 0;
-        shim.getversion = function () { return 'webos-bridge-early'; };
+        shim.getversion = getCompatibleVersion;
         shim.getdebug = function () { return false; };
         shim.getDevice = function () { return deviceInfo.modelName || 'webOS TV'; };
         shim.getManufacturer = function () { return 'LG'; };
@@ -696,6 +698,7 @@
             var parsed = new URL(url, w.location && w.location.href ? w.location.href : undefined);
             parsed.searchParams.delete('sttv_webos_launch');
             parsed.searchParams.delete('sttv_update');
+            parsed.searchParams.delete('sttv_ipk');
             return parsed.origin + parsed.pathname + parsed.search;
         } catch (e) {
             var hashless = url.split('#')[0];
@@ -972,21 +975,10 @@
         if (tag === 'input' || tag === 'textarea') return true;
         return !!ae.isContentEditable;
     }
-    // Returns a version string compatible with the upstream version check format.
-    // Android: returns BuildConfig.VERSION_NAME. webOS: synthesized from app version globals.
+    // Upstream compares this value to its bundled Android version, never to the installed IPK.
     function getCompatibleVersion() {
-        var fallback = '3.0.377';
-        try {
-            if (!w.version) return fallback;
-            var base = String(w.version.VersionBase || '').trim();
-            var patch = parseInt(w.version.publishVersionCode, 10);
-            if (!base) return fallback;
-            if (base.indexOf('.') === -1) base = base + '.0';
-            if (isNaN(patch) || patch < 0) return fallback;
-            return base + '.' + patch;
-        } catch (e) {
-            return fallback;
-        }
+        var script = w.document.getElementById('sttv_bridge');
+        return script && script.getAttribute('data-android-version') || 'webos';
     }
     // =========================================================================
     // Lifecycle Management
@@ -3386,61 +3378,140 @@
         }
         return withCacheBuster(target);
     }
-    function patchMainUpdateFlow() {
-        if (w.__sttvWebOSUpdatePatched) return true;
-        if (
-            typeof w.Main_CheckUpdate !== 'function' ||
-            typeof w.BaseXmlHttpGet !== 'function' ||
-            typeof w.Main_CheckUpdateResult !== 'function' ||
-            typeof w.Main_CheckUpdateFail !== 'function'
-        ) {
-            return false;
+    function requestUpdateService(uri, params, done) {
+        var bridge;
+        var timer = w.setTimeout(function () { finish(null); }, 3000);
+        function finish(result) {
+            if (!timer) return;
+            w.clearTimeout(timer);
+            timer = 0;
+            if (bridge) {
+                try { bridge.cancel(); } catch (e) {}
+            }
+            done(result && result.returnValue ? result : null);
         }
-        var original = w.Main_CheckUpdate;
-        w.Main_CheckUpdate = function (forceUpdate) {
-            if (typeof w.checkUpdates !== 'undefined' && w.checkUpdates) {
-                if (
-                    w.Main_HasUpdate &&
-                    typeof w.Main_isUpdateDialogVisible === 'function' &&
-                    w.Main_isUpdateDialogVisible() &&
-                    w.Settings_value &&
-                    w.Settings_value.update_background &&
-                    w.Settings_value.update_background.defaultValue &&
-                    !forceUpdate
-                ) {
-                    return;
-                }
-                var href = w.location && w.location.href ? w.location.href : '';
-                var knownHost =
-                    href.indexOf('https://fgl27.github.io') !== -1 ||
-                    href.indexOf(FORK_BASE_URL) !== -1;
-                if (knownHost) {
-                    w.BaseXmlHttpGet(FORK_VERSION_URL, w.Main_CheckUpdateResult, w.Main_CheckUpdateFail);
-                    return;
+        try {
+            bridge = new w.PalmServiceBridge();
+            bridge.onservicecallback = function (raw) { finish(safeParse(raw, null)); };
+            bridge.call('luna://' + uri, JSON.stringify(params));
+        } catch (e) { finish(null); }
+    }
+    function newerIpk(candidate, installed) {
+        var left = candidate.split('.');
+        var right = installed.split('.');
+        for (var i = 0; i < 3; i++) {
+            if (+left[i] !== +right[i]) return +left[i] > +right[i];
+        }
+        return false;
+    }
+    // main.js keeps its update functions private. Reuse its dialog, navigation and changelog.
+    function initIpkUpdates() {
+        var dialog = w.document.getElementById('update_dialog');
+        var text = w.document.getElementById('update_dialog_text');
+        var button = w.document.getElementById('update_dialog_upbutton');
+        var label = w.document.getElementById('label_update');
+        var about = w.document.getElementById('dialog_about_text');
+        var changelog = w.document.getElementById('dialog_changelod_text');
+        var dev = FORK_RELEASE_URL.indexOf('/dev/') !== -1;
+        var minimum = dev ? MIN_IPK_VERSION.dev : MIN_IPK_VERSION.release;
+        var appId = 'com.tbsniller.smarttwitchwebostv' + (dev ? '.dev' : '');
+        var runningId = getWebOsAppId();
+        var Observer = w.MutationObserver || w.WebKitMutationObserver;
+        if (!dialog || !button || !text || !Observer || (runningId && runningId !== appId)) return;
+        var version = /[?&]sttv_ipk=(\d+\.\d+\.\d+)(?:&|$)/.exec(w.location.search);
+        var installed = version ? version[1] : '';
+        var checking = false;
+        var showBadge = true;
+        var message = '';
+        var title = 'SmartTwitchWebOSTV · IPK ';
+        var change = w.document.createElement('div');
+        change.textContent = 'webOS · Fixed a bug that hid chat after a few minutes of streaming.';
+        function ipkName(value) {
+            return dev ? value.replace(/^0\.0\./, 'dev-') : value;
+        }
+        function render() {
+            var update = installed && newerIpk(minimum, installed);
+            var info = title + ipkName(installed || '?');
+            if (changelog && changelog.firstElementChild && !change.parentNode) {
+                changelog.insertBefore(change, changelog.firstElementChild.nextSibling);
+            }
+            if (about) {
+                for (var node = about.firstChild; node; node = node.nextSibling) {
+                    if (node.nodeType !== 3) continue;
+                    if (/^Apk: /.test(node.data) || node.data.indexOf(title + '?') === 0) {
+                        node.data = node.data.replace(/^Apk: \S+/, info).replace(title + '?', info);
+                    }
                 }
             }
-            return original.apply(this, arguments);
-        };
-        w.__sttvWebOSUpdatePatched = true;
-        return true;
-    }
-    function patchUpdateResultFlow() {
-        if (w.__sttvWebOSUpdateResultPatched) return true;
-        if (typeof w.Main_CheckUpdateResult !== 'function') return false;
-        var original = w.Main_CheckUpdateResult;
-        w.Main_CheckUpdateResult = function (responseText) {
-            try {
-                var response = JSON.parse(responseText);
-                if (response && typeof response === 'object' && w.version) {
-                    response.publishVersionCode = typeof w.version.publishVersionCode === 'number' ? w.version.publishVersionCode : 0;
-                    response.ApkUrl = '';
-                    return original.call(this, JSON.stringify(response));
+            if (label && showBadge) {
+                label.textContent = update ? 'IPK ' + ipkName(minimum) + ' required' : '';
+                label.style.color = '#FF2828';
+            }
+            if (dialog.classList.contains('hide')) return;
+            var status = message;
+            if (checking) status = 'Checking IPK…';
+            else if (!installed) status = 'Installed version unknown';
+            else if (!status) status = update ? 'Update required' : 'IPK is compatible';
+            var details = info + (update ? ' → ' + ipkName(minimum) : '') + '\n' + status + '\n\n' + change.textContent;
+            var action = update ? (dev ? 'GitHub' : 'Homebrew Channel') : 'OK';
+            if (!installed) action = 'Retry';
+            text.style.whiteSpace = 'pre-line';
+            if (text.textContent !== details) text.textContent = details;
+            if (button.textContent !== action) button.textContent = action;
+        }
+        function check() {
+            message = '';
+            if (installed || checking) return render();
+            checking = true;
+            render();
+            // Older wrappers (including dev-7) do not pass their local appinfo.json version.
+            requestUpdateService('org.webosbrew.hbchannel.service/getAppInfo', {id: appId}, function (result) {
+                var info = result && result.appInfo;
+                if (info && info.id === appId && typeof info.version === 'string' && /^\d+\.\d+\.\d+$/.test(info.version)) {
+                    installed = info.version;
                 }
-            } catch (e) {}
-            return original.apply(this, arguments);
-        };
-        w.__sttvWebOSUpdateResultPatched = true;
-        return true;
+                checking = false;
+                render();
+            });
+        }
+        function activate(event) {
+            if (dialog.classList.contains('hide')) return;
+            if (event.type === 'keydown' && (event.keyCode !== 13 || !button.classList.contains('button_dialog_focused'))) return;
+            event.stopImmediatePropagation();
+            event.preventDefault();
+            if (checking || event.repeat) return;
+            if (!installed) return check();
+            if (!newerIpk(minimum, installed)) {
+                // Close through the upstream window handler without forwarding Back to the underlying screen.
+                var back = createSyntheticKeyEvent('keydown', BACK_DISPATCH_KEY);
+                if (!back) return;
+                backAliasDispatching = true;
+                try { w.dispatchEvent(back); } finally { backAliasDispatching = false; }
+                return;
+            }
+            var target = {id: 'org.webosbrew.hbchannel'};
+            if (dev) target = {id: 'com.webos.app.browser', params: {target: 'https://github.com/TBSniller/SmartTwitchWebOSTV/releases/tag/' + ipkName(minimum)}};
+            requestUpdateService('com.webos.applicationManager/launch', target, function (result) {
+                if (!result) {
+                    message = dev ? target.params.target : 'Open Homebrew Channel manually';
+                    render();
+                }
+            });
+        }
+        var observer = new Observer(render);
+        observer.observe(text, {childList: true});
+        observer.observe(button, {childList: true});
+        if (about) observer.observe(about, {childList: true});
+        if (changelog) observer.observe(changelog, {childList: true});
+        new Observer(function () {
+            if (dialog.classList.contains('hide')) return;
+            showBadge = true;
+            check();
+        }).observe(dialog, {attributes: true, attributeFilter: ['class']});
+        w.addEventListener('keydown', activate, true);
+        button.addEventListener('click', activate, true);
+        try { showBadge = w.localStorage.getItem('update_background') !== '2'; } catch (e) {}
+        check();
     }
     function forceHideBrowserFallbackUi() {
         var ids = ['player_embed_clicks', 'twitch-embed', 'clip_embed', 'scene2_click'];
@@ -4706,13 +4777,8 @@
         A.mCheckRefreshToast = function (type) {
             void type;
         };
-        // IMPLEMENTED (compat): Android APK update flow is not available; fallback performs hard reload.
-        A.UpdateAPK = function (apkUrl, failAll, failDownload) {
-            void apkUrl;
-            void failAll;
-            void failDownload;
-            A.CleanAndLoadUrl(A.mPageUrl());
-        };
+        // NO-OP: IPK actions are handled in the webOS update dialog.
+        A.UpdateAPK = function () {};
         // Ensure queued calls made before bridge readiness are replayed onto the final Android shim.
         drainEarlyAndroidShimQueue(A);
         // Remove temporary early-shim markers to leave a clean final API surface.
@@ -4855,9 +4921,8 @@
     recoverOSInterfaceState();
     // 7) Resume any playback/lifecycle work deferred during hidden state.
     tryLifecycleResume();
-    // 8) Patch selected upstream update flows with webOS-safe variants.
-    patchMainUpdateFlow();
-    patchUpdateResultFlow();
+    // 8) Check installed IPKs independently of the hosted web version.
+    initIpkUpdates();
     ensureVodSafetyPatches();
     // Keep upstream proxy selection behavior. Bridge does not force provider defaults.
     // 9) Install launch/relaunch event bridge.
