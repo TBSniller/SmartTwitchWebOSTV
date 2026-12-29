@@ -140,6 +140,8 @@
     var FORK_BASE_URL = (w.location && w.location.origin ? w.location.origin : 'https://tbsniller.github.io') + detectRepoBasePath();
     var FORK_RELEASE_URL = FORK_BASE_URL + '/release/index.html';
     var FORK_VERSION_URL = FORK_BASE_URL + '/release/githubio/version/version.json';
+    // Raise a channel's minimum only after publishing the required IPK.
+    var MIN_IPK_VERSION = {release: '1.1.0', dev: '0.0.7'};
     // --- Multi-stream warning state ---
     var multiWarnShown = false;       // Whether multi-stream rejection notice was shown.
     var secondaryWarnAt = 0;          // Timestamp of last secondary stream warning.
@@ -160,19 +162,18 @@
     var mainErrorCount = 0;
     var previewErrorCount = 0;
     var mainStallTimerId = 0;         // 8-second stall check timer for main player.
+    var mainRetryTimerId = 0;         // Pending reload after network retry backoff.
     var previewStallTimerId = 0;      // 7-second stall check timer for preview player.
     var reuseFeedSwitchTimerId = 0;   // Timer for ReuseFeedPlayer delayed switch.
     var sceneSafetyStopTimerId = 0;   // Deduped timer for delayed scene-leave cleanup.
     var mainLastProgressWallMs = 0;   // Last wall-clock timestamp with meaningful playback progress.
     var mainLastCurrentTime = 0;      // Last sampled main currentTime (seconds).
-    var mainLastBufferedAhead = 0;    // Last sampled buffered-ahead seconds for main.
     var mainHardReloadCount = 0;      // Number of hard reloads (mv.load) in current cooldown window.
     var mainLastHardReloadMs = 0;     // Wall-clock timestamp of most recent hard reload.
-    var mainDecoderJamRecoveryTimerId = 0; // Timer id for decoder-jam soft recovery follow-up.
+    var mainDecoderRecovery = null;   // Playback baseline and timers for the current pause/play attempt.
 
     // --- Loading indicator state ---
     var mainLoadingSinceAt = 0;       // When main loader was first shown (for hysteresis).
-    var mainLoadingProbeAt = 0;       // Last timeupdate/progress probe timestamp (debounce).
 
     // --- Duration caches ---
     // Android: ExoPlayer provides duration directly. webOS: read from video.duration/seekable.
@@ -198,8 +199,6 @@
     var statusLastBufferedEndSeconds = 0;
     var statusLiveOffsetMainDisplayMs = 0;
     var statusLiveOffsetPreviewDisplayMs = 0;
-    var liveLatencyOffsetMainMs = 0;
-    var liveLatencyOffsetPreviewMs = 0;
     // --- Launch/relaunch event state ---
     // Android: handled by Activity onNewIntent(). webOS: webOSRelaunch event.
     var launchEventHandlersInstalled = false;
@@ -268,7 +267,7 @@
     var usherPlaylistCorsFailureSeen = false; // Session flag: if true, skip doomed browser XHR on usher playlist.
     // --- Loading indicator debounce ---
     // Loader show is delayed by DEBOUNCE_MS to prevent flicker on fast loads.
-    // Loader hide is always immediate (canplay/playing/loadeddata events).
+    // During a stall, wait for the media position to advance before hiding the loader.
     // Android: native loading overlay controlled by ExoPlayer state callbacks.
     var MAIN_LOADING_DEBOUNCE_MS = 450;    // Delay before showing main loader.
     var FEED_LOADING_DEBOUNCE_MS = 450;    // Delay before showing feed loader.
@@ -580,7 +579,7 @@
 
         var deviceInfo = cachedDeviceInfo;
         var sdk = parseInt(deviceInfo.platformVersionMajor || 0, 10) || 0;
-        shim.getversion = function () { return 'webos-bridge-early'; };
+        shim.getversion = getCompatibleVersion;
         shim.getdebug = function () { return false; };
         shim.getDevice = function () { return deviceInfo.modelName || 'webOS TV'; };
         shim.getManufacturer = function () { return 'LG'; };
@@ -699,6 +698,7 @@
             var parsed = new URL(url, w.location && w.location.href ? w.location.href : undefined);
             parsed.searchParams.delete('sttv_webos_launch');
             parsed.searchParams.delete('sttv_update');
+            parsed.searchParams.delete('sttv_ipk');
             return parsed.origin + parsed.pathname + parsed.search;
         } catch (e) {
             var hashless = url.split('#')[0];
@@ -810,7 +810,7 @@
     // webOS:   CSS class toggle ('hide') on upstream DOM elements.
     //
     // Design: Show is debounced (450ms) to prevent flicker on fast loads.
-    //         Hide is always immediate (on canplay/playing/loadeddata).
+    //         Hide immediately on initial playback readiness.
     //         maybeAutoClearMainLoading provides hysteresis (minimum visible duration).
 
     // Low-level DOM toggle — adds/removes 'hide' class. Skips if already in target state.
@@ -884,25 +884,14 @@
     function isMainLoadingVisible() {
         return mainLoadingVisibleState;
     }
-    // Opportunistically hides the main loader if video is playing normally.
-    // Called from timeupdate (~4Hz) and progress events. Has internal debounce
-    // (250ms for timeupdate, 350ms for progress) and hysteresis (minVisibleMs
-    // ensures the loader stays visible for at least that long to avoid blink).
-    // Android: ExoPlayer state machine handles this natively.
-    function maybeAutoClearMainLoading(source, minVisibleMs) {
-        var now = Date.now();
-        if (source === 'timeupdate' && now - mainLoadingProbeAt < 250) return false;
-        if (source === 'progress' && now - mainLoadingProbeAt < 350) return false;
-        mainLoadingProbeAt = now;
-        if (!isMainLoadingVisible()) return false;
-        if (isBrowserFallbackVisible()) return false;
-        if (!isMainActive() || !mv || !hasVideoSource(mv)) return false;
-        if (mv.ended || mv.paused || mv.readyState < 2) return false;
-        var minMs = minVisibleMs > 0 ? minVisibleMs : 0;
-        if (minMs > 0 && mainLoadingSinceAt > 0 && now - mainLoadingSinceAt < minMs) return false;
+    // Only called when the media position changes. Downloads can continue on a frozen frame.
+    function maybeAutoClearMainLoading() {
+        if (!mainStallTimerId && !mainLoadingShowTimerId && !isMainLoadingVisible()) return;
+        if (mainDecoderRecovery || !isMainActive() || isBrowserFallbackVisible()) return;
+        if (mv.ended || mv.paused || mv.seeking || mv.readyState < 2) return;
+        if (mainLoadingSinceAt > 0 && Date.now() - mainLoadingSinceAt < 300) return;
         clearMainStallTimer();
         setMainLoading(false);
-        return true;
     }
     // Checks if a video element has an active source (src or currentSrc).
     function hasVideoSource(v) {
@@ -986,21 +975,10 @@
         if (tag === 'input' || tag === 'textarea') return true;
         return !!ae.isContentEditable;
     }
-    // Returns a version string compatible with the upstream version check format.
-    // Android: returns BuildConfig.VERSION_NAME. webOS: synthesized from app version globals.
+    // Upstream compares this value to its bundled Android version, never to the installed IPK.
     function getCompatibleVersion() {
-        var fallback = '3.0.377';
-        try {
-            if (!w.version) return fallback;
-            var base = String(w.version.VersionBase || '').trim();
-            var patch = parseInt(w.version.publishVersionCode, 10);
-            if (!base) return fallback;
-            if (base.indexOf('.') === -1) base = base + '.0';
-            if (isNaN(patch) || patch < 0) return fallback;
-            return base + '.' + patch;
-        } catch (e) {
-            return fallback;
-        }
+        var script = w.document.getElementById('sttv_bridge');
+        return script && script.getAttribute('data-android-version') || 'webos';
     }
     // =========================================================================
     // Lifecycle Management
@@ -1178,6 +1156,9 @@
             var now = Date.now();
             if (now - backAliasLastDispatchAt < 120) return;
             backAliasLastDispatchAt = now;
+            if (w.document.querySelector('#update_dialog:not(.hide), #dialog_about:not(.hide) #dialog_changelod_text:not(.hideimp)')) {
+                return dispatchUpdateBack();
+            }
             backAliasDispatching = true;
             var dispatchKey = getBackDispatchKey();
             dispatchBodyKey(dispatchKey, false);
@@ -1245,6 +1226,7 @@
         v.preload = 'metadata';
         v.playsInline = true;
         v.setAttribute('playsinline', 'playsinline');
+        v.addEventListener('loadstart', function () { v.__sttvLiveOffset = null; });
         v.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;background:#000;object-fit:cover;display:none;pointer-events:none;z-index:' + z;
         return v;
     }
@@ -1258,6 +1240,9 @@
             w.document.body.insertBefore(root, w.document.body.firstChild);
         }
         return true;
+    }
+    function refreshMainChatLatency() {
+        if (ms.type === 1 && w.Android && typeof w.Android.getLatency === 'function') w.Android.getLatency(0);
     }
     // Lazily creates root + main video and installs main event handlers.
     function ensure() {
@@ -1274,64 +1259,54 @@
         mv.addEventListener('loadedmetadata', function () {
             if (ms.resume > 0 && (ms.type === 2 || ms.type === 3)) try { mv.currentTime = Math.max(0, ms.resume / 1000); } catch (e) {}
             call('Play_UpdateDuration', [getMainDurationMs()]);
+            refreshMainChatLatency();
             mainErrorCount = 0;
             clearMainStallTimer();
             markMainProgressBaseline();
             tryPlay(mv);
             applyAudio();
         });
-        // canplay: enough data to start playing. Hide loader immediately.
-        mv.addEventListener('canplay', function () {
+        // A ready frame is sufficient at startup. After a stall, wait for timeupdate.
+        function onMainReady() {
+            if (mainStallTimerId || mainDecoderRecovery) return;
             mainErrorCount = 0;
-            clearMainStallTimer();
             markMainProgressBaseline();
             setMainLoading(false);
-        });
-        // playing: playback started or resumed. Hide loader immediately.
+        }
+        mv.addEventListener('loadeddata', onMainReady);
+        mv.addEventListener('canplay', onMainReady);
         mv.addEventListener('playing', function () {
-            mainErrorCount = 0;
-            clearMainStallTimer();
-            markMainProgressBaseline();
-            setMainLoading(false);
+            refreshMainChatLatency();
+            onMainReady();
         });
         // pause: user paused or stream ended. Hide loader if not ended.
         mv.addEventListener('pause', function () {
+            // The recovery's own pause must not cancel its resume or follow-up check.
+            if (mainDecoderRecovery) return;
             clearMainStallTimer();
-            clearMainDecoderJamRecoveryTimer();
             if (!mv || mv.ended) return;
             setMainLoading(false);
         });
-        // loadeddata: first frame decoded. Hide loader immediately.
-        mv.addEventListener('loadeddata', function () {
-            mainErrorCount = 0;
-            clearMainStallTimer();
-            markMainProgressBaseline();
-            setMainLoading(false);
-        });
-        // timeupdate: fires ~4Hz during playback. Opportunistically hides loader.
+        // Some players emit timeupdate even when currentTime is unchanged.
         mv.addEventListener('timeupdate', function () {
-            mainErrorCount = 0;
-            var current = !isNaN(mv.currentTime) && isFinite(mv.currentTime) ? mv.currentTime : 0;
+            var current = mv.currentTime;
+            if (!isFinite(current) || current < 0) return;
+            // Ad transitions can restart the timeline. Require forward movement after the reset.
+            if (mainDecoderRecovery && current < mainDecoderRecovery.startTime) mainDecoderRecovery.startTime = current;
+            if (current < mainLastCurrentTime) mainLastCurrentTime = current;
             if (current > mainLastCurrentTime + 0.01) {
+                mainErrorCount = 0;
                 mainLastCurrentTime = current;
                 mainLastProgressWallMs = Date.now();
+                maybeAutoClearMainLoading();
             }
-            maybeAutoClearMainLoading('timeupdate', 300);
-        });
-        // progress: new data downloaded. Opportunistically hides loader.
-        mv.addEventListener('progress', function () {
-            var bufferedAhead = getBufferedAheadSeconds(mv);
-            if (bufferedAhead > mainLastBufferedAhead + 0.05) {
-                mainLastProgressWallMs = Date.now();
-            }
-            mainLastBufferedAhead = bufferedAhead;
-            maybeAutoClearMainLoading('progress', 600);
         });
         // seeking: user seeked. Request debounced loader show + schedule stall check.
         mv.addEventListener('seeking', function () {
             requestMainLoadingShow();
             scheduleMainStallCheck();
         });
+        mv.addEventListener('seeked', refreshMainChatLatency);
         // waiting: playback stalled (buffer underrun). Show loader unless user-paused.
         mv.addEventListener('waiting', function () {
             if (isVideoPausedByUser(mv)) {
@@ -1360,14 +1335,12 @@
         });
         // ended: playback finished. Notify upstream app.
         mv.addEventListener('ended', function () {
-            clearMainStallTimer();
-            clearMainDecoderJamRecoveryTimer();
+            cancelMainRecovery();
             call('Play_PannelEndStart', [ms.type, 0, 0]);
         });
         // error: playback error. Retry up to 2x, then escalate to upstream failure handler.
         mv.addEventListener('error', function () {
-            clearMainStallTimer();
-            clearMainDecoderJamRecoveryTimer();
+            cancelMainRecovery();
             setMainLoading(false);
             if (mv && mv.error && mv.error.code === 1) return;
             if (retryMainPlayback()) return;
@@ -1468,7 +1441,6 @@
         try { v.removeAttribute('src'); v.load(); } catch (e2) {}
         hide(v);
         if (v === mv) {
-            clearMainStallTimer();
             mainErrorCount = 0;
             resetMainRecoveryState();
             setMainLoading(false);
@@ -1597,35 +1569,74 @@
         var out = seconds.toFixed(2);
         return (seconds < 10 ? '&nbsp;&nbsp;' : '') + out;
     }
-    // Calculates live stream latency offset (how far behind live edge).
-    // Android: ExoPlayer provides this natively. webOS: estimated from seekable window.
-    function getCurrentLiveOffsetMs(video, durationMs, positionMs, previewPath) {
+    // Prefer a native wall-clock mapping; other paths only estimate distance to available media.
+    // Do not subtract an inferred baseline or feed display smoothing back into chat timing.
+    function getCurrentLiveOffsetMs(video) {
         if (!video) return 0;
-        var liveOffsetMs = 0;
-        try {
-            if (video.seekable && video.seekable.length > 0) {
-                var liveEdge = video.seekable.end(video.seekable.length - 1);
-                var now = !isNaN(video.currentTime) && isFinite(video.currentTime) ? video.currentTime : 0;
-                liveOffsetMs = Math.max(0, Math.floor((liveEdge - now) * 1000));
+        var source = video.src || video.currentSrc || '';
+        var sample = video.__sttvLiveOffset;
+        if (!sample || sample.source !== source) {
+            sample = {source: source, valueMs: null, method: 'unavailable'};
+            video.__sttvLiveOffset = sample;
+        }
+        var offsetMs = null;
+        var method = 'unavailable';
+        var position = parseFloat(video.currentTime);
+        if (source && video.readyState >= 1 && isFinite(position) && position >= 0) {
+            // getStartDate(), when supported, maps media time zero to an absolute time.
+            try {
+                if (typeof video.getStartDate === 'function') {
+                    var startDate = video.getStartDate();
+                    var startMs = startDate && typeof startDate.getTime === 'function' ? startDate.getTime() : NaN;
+                    var wallOffsetMs = Date.now() - startMs - position * 1000;
+                    if (isFinite(startMs) && startMs > 0 && isFinite(wallOffsetMs) && wallOffsetMs >= 0 && wallOffsetMs <= 2147483647) {
+                        offsetMs = wallOffsetMs;
+                        method = 'wall_clock';
+                    }
+                }
+            } catch (e) {}
+            if (offsetMs === null) {
+                try {
+                    if (video.seekable && video.seekable.length) {
+                        var edge = video.seekable.end(video.seekable.length - 1);
+                        if (isFinite(edge) && edge >= position) {
+                            offsetMs = (edge - position) * 1000;
+                            method = 'seekable';
+                        }
+                    }
+                } catch (e2) {}
             }
-        } catch (e) {
-            liveOffsetMs = 0;
+            if (offsetMs === null) {
+                // Use the current element's timeline, not cached duration or startup placeholders.
+                var duration = parseFloat(video.duration);
+                if (isFinite(duration) && duration > 0 && duration >= position) {
+                    offsetMs = (duration - position) * 1000;
+                    method = 'duration';
+                }
+            }
+            if (offsetMs === null) {
+                try {
+                    var ranges = video.buffered;
+                    for (var i = 0; ranges && i < ranges.length; i++) {
+                        var start = ranges.start(i);
+                        var end = ranges.end(i);
+                        if (isFinite(start) && isFinite(end) && start <= position && position <= end) {
+                            offsetMs = (end - position) * 1000;
+                            method = 'buffered';
+                            break;
+                        }
+                    }
+                } catch (e3) {}
+            }
         }
-        var offset = durationMs - positionMs;
-        if (offset < 0) offset = 0;
-        var localOffset = previewPath ? liveLatencyOffsetPreviewMs : liveLatencyOffsetMainMs;
-        if (localOffset === 0 && offset > 0 && liveOffsetMs > offset + 3000) {
-            localOffset = liveOffsetMs - offset;
-            if (previewPath) liveLatencyOffsetPreviewMs = localOffset;
-            else liveLatencyOffsetMainMs = localOffset;
+        if (offsetMs !== null && isFinite(offsetMs) && offsetMs >= 0 && offsetMs <= 2147483647) {
+            sample.valueMs = Math.floor(offsetMs);
+            sample.method = method;
+        } else {
+            // Missing metadata is not a fresh measurement of zero latency.
+            sample.method = sample.valueMs === null ? 'unavailable' : 'last_known';
         }
-        liveOffsetMs -= localOffset;
-        if (liveOffsetMs < 0) {
-            if (previewPath) liveLatencyOffsetPreviewMs = 0;
-            else liveLatencyOffsetMainMs = 0;
-            liveOffsetMs = 0;
-        }
-        return smoothLiveOffsetMs(liveOffsetMs, !!previewPath);
+        return sample.valueMs === null ? 0 : sample.valueMs;
     }
     function smoothLiveOffsetMs(rawMs, previewPath) {
         var next = parseInt(rawMs, 10);
@@ -1793,7 +1804,7 @@
         if (video === mv && durationMs > 0) mainDurationMsCached = durationMs;
         var bufferSeconds = getBufferedAheadSeconds(video);
         var bufferMs = Math.round(bufferSeconds * 1000);
-        var liveOffsetMs = showLatency ? getCurrentLiveOffsetMs(video, durationMs, positionMs, !!usePreviewList) : 0;
+        var liveOffsetMs = showLatency ? smoothLiveOffsetMs(getCurrentLiveOffsetMs(video), !!usePreviewList) : 0;
         updateStatusCounters(video, !!usePreviewList);
         var payload = [
             getAndroidCounterText(statusConSpeed, statusConSpeedAVG, statusSpeedCounter),
@@ -1828,8 +1839,6 @@
         statusLastBufferedEndSeconds = 0;
         statusLiveOffsetMainDisplayMs = 0;
         statusLiveOffsetPreviewDisplayMs = 0;
-        liveLatencyOffsetMainMs = 0;
-        liveLatencyOffsetPreviewMs = 0;
     }
     // =========================================================================
     // Seek, Audio, Quality, and Playback Control
@@ -1839,6 +1848,7 @@
     // Android: ExoPlayer.seekTo(). webOS: video.currentTime = seconds.
     function seekMainToMs(positionMs) {
         if (!mv) return;
+        cancelMainRecovery();
         var timeline = getVideoTimelineState(mv);
         var jumpPosition = positionMs > 0 ? positionMs : 0;
         var duration = timeline.durationMs > 0 ? timeline.durationMs : getMainDurationMs();
@@ -1921,16 +1931,19 @@
         w.clearTimeout(previewStallTimerId);
         previewStallTimerId = 0;
     }
-    function clearMainDecoderJamRecoveryTimer() {
-        if (!mainDecoderJamRecoveryTimerId) return;
-        w.clearTimeout(mainDecoderJamRecoveryTimerId);
-        mainDecoderJamRecoveryTimerId = 0;
+    function cancelMainRecovery() {
+        clearMainStallTimer();
+        if (mainRetryTimerId) w.clearTimeout(mainRetryTimerId);
+        mainRetryTimerId = 0;
+        if (!mainDecoderRecovery) return;
+        w.clearTimeout(mainDecoderRecovery.resumeTimerId);
+        w.clearTimeout(mainDecoderRecovery.checkTimerId);
+        mainDecoderRecovery = null;
     }
     function resetMainRecoveryState() {
-        clearMainDecoderJamRecoveryTimer();
+        cancelMainRecovery();
         mainLastProgressWallMs = Date.now();
         mainLastCurrentTime = 0;
-        mainLastBufferedAhead = 0;
         mainHardReloadCount = 0;
         mainLastHardReloadMs = 0;
     }
@@ -1939,12 +1952,10 @@
         mainLastProgressWallMs = now;
         if (!mv) {
             mainLastCurrentTime = 0;
-            mainLastBufferedAhead = 0;
             return;
         }
         var current = !isNaN(mv.currentTime) && isFinite(mv.currentTime) ? mv.currentTime : 0;
         mainLastCurrentTime = current;
-        mainLastBufferedAhead = getBufferedAheadSeconds(mv);
     }
     function classifyMainStall() {
         if (!mv || !hasVideoSource(mv) || !isMainActive() || isVideoPausedByUser(mv) || mv.ended) return 'not_applicable';
@@ -1975,28 +1986,32 @@
             ' errCount=' + mainErrorCount);
     }
     function attemptDecoderJamRecovery() {
-        if (!isMainActive() || !mv) return false;
+        if (!isMainActive() || !mv || mainDecoderRecovery) return false;
         if (isVideoPausedByUser(mv) || mv.ended) return false;
-        clearMainDecoderJamRecoveryTimer();
         requestMainLoadingShow();
-        var startTime = !isNaN(mv.currentTime) && isFinite(mv.currentTime) ? mv.currentTime : 0;
+        var video = mv;
+        var source = video.src;
+        var recovery = {startTime: isFinite(video.currentTime) ? video.currentTime : 0, resumeTimerId: 0, checkTimerId: 0};
+        function isCurrentRecovery() {
+            if (mainDecoderRecovery !== recovery) return false;
+            if (mv === video && video.src === source && isMainActive() && !video.ended) return true;
+            cancelMainRecovery();
+            return false;
+        }
+        mainDecoderRecovery = recovery;
         debugStallDecision('decoder_jam', 'soft_recovery_start');
-        try { mv.pause(); } catch (e) {}
-        w.setTimeout(function () {
-            if (!isMainActive() || !mv) return;
-            if (isVideoPausedByUser(mv) || mv.ended) return;
-            tryPlay(mv);
+        try { video.pause(); } catch (e) {}
+        recovery.resumeTimerId = w.setTimeout(function () {
+            if (!isCurrentRecovery()) return;
+            // A real play/pause command cancels recovery before reaching this callback.
+            tryPlay(video);
             applyAudio();
         }, 100);
-        mainDecoderJamRecoveryTimerId = w.setTimeout(function () {
-            mainDecoderJamRecoveryTimerId = 0;
-            if (!isMainActive() || !mv) return;
-            if (isVideoPausedByUser(mv) || mv.ended) {
-                setMainLoading(false);
-                return;
-            }
-            var current = !isNaN(mv.currentTime) && isFinite(mv.currentTime) ? mv.currentTime : 0;
-            if (current > startTime + 0.1) {
+        recovery.checkTimerId = w.setTimeout(function () {
+            if (!isCurrentRecovery()) return;
+            var current = !isNaN(video.currentTime) && isFinite(video.currentTime) ? video.currentTime : 0;
+            cancelMainRecovery();
+            if (!video.paused && current > recovery.startTime + 0.1) {
                 markMainProgressBaseline();
                 setMainLoading(false);
                 clearMainLoadingShowTimer();
@@ -2027,11 +2042,12 @@
             return false;
         }
         if (mainErrorCount >= 2) return false;
-        clearMainDecoderJamRecoveryTimer();
+        cancelMainRecovery();
         mainErrorCount += 1;
         requestMainLoadingShow();
         if (ms.type === 2 || ms.type === 3) ms.resume = mtime();
-        w.setTimeout(function () {
+        mainRetryTimerId = w.setTimeout(function () {
+            mainRetryTimerId = 0;
             if (!isMainActive() || !mv) return;
             var loadNow = Date.now();
             if (mainLastHardReloadMs > 0 && loadNow - mainLastHardReloadMs > HARD_RELOAD_COOLDOWN_WINDOW_MS) {
@@ -2083,7 +2099,6 @@
         var ft = parseInt(failType, 10) || 1;
         var ec = parseInt(errorCode, 10) || 0;
         setMainLoading(false);
-        clearMainStallTimer();
         resetMainRecoveryState();
         // For live playback, prefer the live-clean path to avoid aggressive forced
         // end/start loops that can bounce back to the home screen on transient failures.
@@ -2096,7 +2111,8 @@
     }
     // Schedules an 8-second stall check for main player. If unresolved, retries or fails.
     function scheduleMainStallCheck() {
-        clearMainStallTimer();
+        if (mainStallTimerId || mainDecoderRecovery) return;
+        markMainProgressBaseline();
         mainStallTimerId = w.setTimeout(function () {
             mainStallTimerId = 0;
             var classification = classifyMainStall();
@@ -2117,12 +2133,10 @@
                 return;
             }
             if (classification === 'decoder_jam') {
-                if (maybeAutoClearMainLoading('stall_timer', 1000)) return;
                 if (attemptDecoderJamRecovery()) return;
                 handleMainPlaybackFailure(1, 0);
                 return;
             }
-            if (maybeAutoClearMainLoading('stall_timer', 1000)) return;
             if (retryMainPlayback()) return;
             handleMainPlaybackFailure(1, 0);
         }, 8000);
@@ -2255,7 +2269,6 @@
         ms.qp = -1;
         ms.resume = 0;
         mainDurationMsCached = 0;
-        liveLatencyOffsetMainMs = 0;
     }
     function resetPreviewState() {
         ps.type = 1;
@@ -2269,7 +2282,6 @@
         ps.multi = 1;
         ps.resume = 0;
         previewDurationMsCached = 0;
-        liveLatencyOffsetPreviewMs = 0;
     }
     // =========================================================================
     // Core Playback Entry Points
@@ -2283,7 +2295,6 @@
         clear(pv);
         resetPreviewState();
         resetVideoStatusCounters();
-        clearMainStallTimer();
         mainErrorCount = 0;
         resetMainRecoveryState();
         requestMainLoadingShow();
@@ -3370,61 +3381,91 @@
         }
         return withCacheBuster(target);
     }
-    function patchMainUpdateFlow() {
-        if (w.__sttvWebOSUpdatePatched) return true;
-        if (
-            typeof w.Main_CheckUpdate !== 'function' ||
-            typeof w.BaseXmlHttpGet !== 'function' ||
-            typeof w.Main_CheckUpdateResult !== 'function' ||
-            typeof w.Main_CheckUpdateFail !== 'function'
-        ) {
-            return false;
-        }
-        var original = w.Main_CheckUpdate;
-        w.Main_CheckUpdate = function (forceUpdate) {
-            if (typeof w.checkUpdates !== 'undefined' && w.checkUpdates) {
-                if (
-                    w.Main_HasUpdate &&
-                    typeof w.Main_isUpdateDialogVisible === 'function' &&
-                    w.Main_isUpdateDialogVisible() &&
-                    w.Settings_value &&
-                    w.Settings_value.update_background &&
-                    w.Settings_value.update_background.defaultValue &&
-                    !forceUpdate
-                ) {
-                    return;
-                }
-                var href = w.location && w.location.href ? w.location.href : '';
-                var knownHost =
-                    href.indexOf('https://fgl27.github.io') !== -1 ||
-                    href.indexOf(FORK_BASE_URL) !== -1;
-                if (knownHost) {
-                    w.BaseXmlHttpGet(FORK_VERSION_URL, w.Main_CheckUpdateResult, w.Main_CheckUpdateFail);
-                    return;
-                }
+    function requestUpdateService(uri, params, done) {
+        var bridge;
+        var timer = w.setTimeout(function () { finish(null); }, 3000);
+        function finish(result) {
+            if (!timer) return;
+            w.clearTimeout(timer);
+            timer = 0;
+            if (bridge) {
+                try { bridge.cancel(); } catch (e) {}
             }
-            return original.apply(this, arguments);
-        };
-        w.__sttvWebOSUpdatePatched = true;
-        return true;
+            done(result && result.returnValue ? result : null);
+        }
+        try {
+            bridge = new w.PalmServiceBridge();
+            bridge.onservicecallback = function (raw) { finish(safeParse(raw, null)); };
+            bridge.call('luna://' + uri, JSON.stringify(params));
+        } catch (e) { finish(null); }
     }
-    function patchUpdateResultFlow() {
-        if (w.__sttvWebOSUpdateResultPatched) return true;
-        if (typeof w.Main_CheckUpdateResult !== 'function') return false;
-        var original = w.Main_CheckUpdateResult;
-        w.Main_CheckUpdateResult = function (responseText) {
-            try {
-                var response = JSON.parse(responseText);
-                if (response && typeof response === 'object' && w.version) {
-                    response.publishVersionCode = typeof w.version.publishVersionCode === 'number' ? w.version.publishVersionCode : 0;
-                    response.ApkUrl = '';
-                    return original.call(this, JSON.stringify(response));
-                }
-            } catch (e) {}
-            return original.apply(this, arguments);
+    function newerIpk(candidate, installed) {
+        var left = candidate.split('.');
+        var right = installed.split('.');
+        for (var i = 0; i < 3; i++) {
+            if (+left[i] !== +right[i]) return +left[i] > +right[i];
+        }
+        return false;
+    }
+    // Both views share one upstream window listener. A second Back would close the next view too.
+    function dispatchUpdateBack() {
+        var back = createSyntheticKeyEvent('keydown', BACK_DISPATCH_KEY);
+        if (!back) return;
+        backAliasDispatching = true;
+        try { w.dispatchEvent(back); } finally { backAliasDispatching = false; }
+    }
+    // The hosted app owns its update dialog. Supply only the local IPK state and launch target.
+    function initIpkUpdates() {
+        var dev = FORK_RELEASE_URL.indexOf('/dev/') !== -1;
+        var minimum = dev ? MIN_IPK_VERSION.dev : MIN_IPK_VERSION.release;
+        var appId = 'com.tbsniller.smarttwitchwebostv' + (dev ? '.dev' : '');
+        var runningId = getWebOsAppId();
+        if (runningId && runningId !== appId) return;
+        var version = /[?&]sttv_ipk=(\d+\.\d+\.\d+)(?:&|$)/.exec(w.location.search);
+        var installed = version ? version[1] : '';
+        function ipkName(value) {
+            return dev ? value.replace(/^0\.0\./, 'dev-') : value;
+        }
+        var target = {id: 'org.webosbrew.hbchannel'};
+        if (dev) target = {id: 'com.webos.app.browser', params: {target: 'https://github.com/TBSniller/SmartTwitchWebOSTV/releases/tag/' + ipkName(minimum)}};
+        var checking = false, launching = false;
+        var title = 'SmartTwitchWebOSTV · IPK ';
+        var ipk = {
+            change: {title: 'SmartTwitchWebOSTV', changes: ['Fixed a bug that hid chat after a few minutes of streaming.']},
+            title: title + ipkName(installed || '?'),
+            action: dev ? 'GitHub' : 'Homebrew Channel',
+            check: function (done) {
+                if (installed) return complete(done);
+                if (checking) return;
+                checking = true;
+                // Older wrappers do not pass their local appinfo.json version.
+                requestUpdateService('org.webosbrew.hbchannel.service/getAppInfo', {id: appId}, function (result) {
+                    var info = result && result.appInfo;
+                    if (info && info.id === appId && typeof info.version === 'string' && /^\d+\.\d+\.\d+$/.test(info.version)) {
+                        installed = info.version;
+                    }
+                    checking = false;
+                    complete(done);
+                });
+            },
+            open: function () {
+                if (launching) return;
+                launching = true;
+                requestUpdateService('com.webos.applicationManager/launch', target, function (result) {
+                    launching = false;
+                    if (!result) ipk.showWarning(dev ? target.params.target : 'Open Homebrew Channel manually', 5000);
+                });
+            }
         };
-        w.__sttvWebOSUpdateResultPatched = true;
-        return true;
+        function complete(done) {
+            ipk.known = !!installed;
+            ipk.required = ipk.known && newerIpk(minimum, installed);
+            ipk.title = title + ipkName(installed || '?');
+            ipk.notice = ipk.known ? 'IPK ' + ipkName(installed) + ' is compatible' : 'Installed version unknown';
+            if (ipk.required) ipk.notice = 'IPK update available · ' + ipkName(installed) + ' → ' + ipkName(minimum);
+            done();
+        }
+        w.Android.webOSIPK = ipk;
     }
     function forceHideBrowserFallbackUi() {
         var ids = ['player_embed_clicks', 'twitch-embed', 'clip_embed', 'scene2_click'];
@@ -4213,6 +4254,7 @@
                 sameTarget: sameTarget
             });
             if (!tg || sameTarget) return;
+            cancelMainRecovery();
             ms.resume = ms.type === 2 || ms.type === 3 ? mtime() : 0;
             ms.uri = tg;
             mv.src = tg;
@@ -4524,7 +4566,9 @@
         };
         // IMPLEMENTED: Explicit play/pause control for both main and preview players.
         A.PlayPause = function (st) {
+            cancelMainRecovery();
             var shouldPlay = !!st;
+            if (!shouldPlay) setMainLoading(false);
             var targets = [mv, pv];
             var i;
             for (i = 0; i < targets.length; i++) {
@@ -4537,7 +4581,7 @@
         // IMPLEMENTED: Toggles playback state based on main player pause flag and notifies upstream callback.
         A.PlayPauseChange = function () {
             if (!mv) return;
-            var nextPlaying = mv.paused;
+            var nextPlaying = mainDecoderRecovery ? false : mv.paused;
             A.PlayPause(nextPlaying);
             call('Play_PlayPauseChange', [nextPlaying, ms.type || 1]);
         };
@@ -4574,9 +4618,12 @@
             var chatNumber = parseInt(n, 10);
             if (!isFinite(chatNumber) || chatNumber < 0) chatNumber = 0;
             var video = chatNumber === 1 && pv ? pv : mv;
-            var duration = video === pv ? getPreviewDurationMs() : getMainDurationMs();
-            var position = video === pv ? getPreviewCurrentTimeMs() : getMainCurrentTimeMs();
-            var liveOffset = getCurrentLiveOffsetMs(video, duration, position, video === pv);
+            var liveOffset = getCurrentLiveOffsetMs(video);
+            bridgeDebugLog('chat_latency_sample', {
+                chatNumber: chatNumber,
+                offsetMs: liveOffset,
+                method: video && video.__sttvLiveOffset ? video.__sttvLiveOffset.method : 'unavailable'
+            });
             call('ChatLive_SetLatency', [chatNumber, liveOffset]);
         };
         // IMPLEMENTED: Applies per-channel enabled flags for audio mixer logic.
@@ -4664,9 +4711,10 @@
         A.hasNotificationPermission = function () { return true; };
         // IMPLEMENTED (compat): Install source check returns true to satisfy Android guard paths.
         A.getInstallFromPLay = function () { return true; };
-        // NO-OP: Android shows native Toast message; webOS bridge leaves UI messaging to upstream JS.
+        // Use the app's own warning for its update toast preference.
         A.showToast = function (toast) {
-            void toast;
+            var ipk = A.webOSIPK;
+            if (ipk && ipk.required && typeof toast === 'string' && toast.indexOf(ipk.notice) === 0) ipk.showWarning(toast, 3000);
         };
         // NO-OP: Android writes extended logs to Logcat; webOS build intentionally suppresses bridge chatter.
         A.LongLog = function (log) {
@@ -4684,13 +4732,8 @@
         A.mCheckRefreshToast = function (type) {
             void type;
         };
-        // IMPLEMENTED (compat): Android APK update flow is not available; fallback performs hard reload.
-        A.UpdateAPK = function (apkUrl, failAll, failDownload) {
-            void apkUrl;
-            void failAll;
-            void failDownload;
-            A.CleanAndLoadUrl(A.mPageUrl());
-        };
+        // NO-OP: IPK actions are handled in the webOS update dialog.
+        A.UpdateAPK = function () {};
         // Ensure queued calls made before bridge readiness are replayed onto the final Android shim.
         drainEarlyAndroidShimQueue(A);
         // Remove temporary early-shim markers to leave a clean final API surface.
@@ -4833,9 +4876,8 @@
     recoverOSInterfaceState();
     // 7) Resume any playback/lifecycle work deferred during hidden state.
     tryLifecycleResume();
-    // 8) Patch selected upstream update flows with webOS-safe variants.
-    patchMainUpdateFlow();
-    patchUpdateResultFlow();
+    // 8) Check installed IPKs independently of the hosted web version.
+    initIpkUpdates();
     ensureVodSafetyPatches();
     // Keep upstream proxy selection behavior. Bridge does not force provider defaults.
     // 9) Install launch/relaunch event bridge.

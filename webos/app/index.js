@@ -95,6 +95,7 @@
         try {
             var parsed = new URL(url, global.location && global.location.href ? global.location.href : undefined);
             parsed.searchParams.delete(LAUNCH_TOKEN_PARAM);
+            parsed.searchParams.delete('sttv_ipk');
             parsed.searchParams.delete('sttv_update');
             return parsed.origin + parsed.pathname + parsed.search;
         } catch (error) {
@@ -145,12 +146,22 @@
             debugLog('launch_skip_same_target', {launchEvent: eventName || 'launch'});
             return;
         }
-        target = withLaunchToken(target);
-
-        if (!target) return;
         launchNavigationCommitted = true;
         debugLog('launch_navigate', {launchEvent: eventName || 'launch', target: comparableUrl(target)});
-        global.location.replace(target);
+        // Only the packaged page can read its own appinfo.json. Keep custom launch targets untouched.
+        var timer;
+        var sent = false;
+        function navigate(info) {
+            if (sent) return;
+            sent = true;
+            if (timer) global.clearTimeout(timer);
+            if (info && /^\d+\.\d+\.\d+$/.test(info.version)) target += '?sttv_ipk=' + info.version;
+            global.location.replace(withLaunchToken(target));
+        }
+        if (target === DEFAULT_TARGET_URL && global.webOS && global.webOS.fetchAppInfo) {
+            timer = global.setTimeout(navigate, 400);
+            try { global.webOS.fetchAppInfo(navigate); } catch (e) { navigate(); }
+        } else navigate();
     }
     function installLaunchHandlers() {
         if (launchHandlersInstalled || !global.document || typeof global.document.addEventListener !== 'function') return;

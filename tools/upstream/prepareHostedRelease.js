@@ -1,3 +1,4 @@
+const {createHash} = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -6,7 +7,6 @@ const releaseSourceDir = path.join(root, 'release');
 const bridgeSource = path.join(root, 'webos', 'bridge', 'webosCompatBridge.js');
 const defaultOutputRoot = path.join(root, '.tmp', 'hosted-release-artifact');
 const defaultChannel = 'release';
-const bridgeTag = '<script src="githubio/js/webosCompatBridge.js"></script>';
 const mainScriptRegex = /<script\b(?=[^>]*\bsrc\s*=\s*['"][^'"]*githubio\/js\/main\.js(?:\?[^'"]*)?['"])[^>]*>\s*<\/script>/i;
 const anyBridgeTagRegex = /<script\b(?=[^>]*\bsrc\s*=\s*['"][^'"]*webos(?:Hosted|Compat)Bridge\.js(?:\?[^'"]*)?['"])[^>]*>\s*<\/script>\s*/gi;
 const bridgeTagGlobalRegex = /<script\b(?=[^>]*\bsrc\s*=\s*['"][^'"]*githubio\/js\/webosCompatBridge\.js(?:\?[^'"]*)?['"])[^>]*>\s*<\/script>/gi;
@@ -125,6 +125,103 @@ function adaptBridgeForChannel(stagedBridgePath, channel) {
     fs.writeFileSync(stagedBridgePath, bridge);
 }
 
+// Inserted inside the upstream closure before mainstart. Keep this function ES5.
+function bindIpkUpdates(ipk) {
+    if (!ipk || !Array.isArray(version.changelog)) return;
+    var about = Main_getElementById('dialog_about_text'), button = Main_getElementById('update_dialog_upbutton');
+    if (!about || !button) return;
+    var init = Main_checkVersion, enter = Main_UpdateDialogKeyEnter, key = Main_UpdateDialogKeyFun;
+    var latest;
+    version.changelog.unshift(ipk.change);
+
+    function updateLabels() {
+        if (ipk.notice) STR_UPDATE_AVAILABLE = ipk.notice;
+        STR_UPDATE = ipk.action;
+        STR_UPDATE_CHECK = ipk.known ? 'OK' : 'Retry';
+        STR_UPDATE_LATEST = ipk.required ? latest : ipk.notice || latest;
+        // About includes the Android version in a text node alongside other device details.
+        for (var node = about.firstChild; node; node = node.nextSibling) {
+            if (node.nodeType === 3) node.data = node.data.replace(/^(Apk: \S+|SmartTwitchWebOSTV · IPK \?)/, ipk.title);
+        }
+    }
+
+    function checked() {
+        var manual = Main_Ischecking;
+        var notify = ipk.required && !Settings_value.update_background.defaultValue;
+        Main_Ischecking = false;
+        Main_HasUpdate = ipk.required;
+        updateLabels();
+        if (Main_isUpdateDialogVisible()) {
+            if (notify) Main_WarnUpdate(false, true);
+            else Main_UpdateDialogTitle();
+            Main_UpdateDialogSetTitle();
+        } else if (!manual && notify) {
+            var busy = Main_isAboutDialogVisible() || Main_isScene2DocVisible() ||
+                document.querySelector('#scene1 > .screens[id*="dialog"]:not(.hide):not(#dialog_loading)');
+            // skipShowUpdateDialog suppresses the popup only. Keep the badge in both modes.
+            if (busy) Main_update_show_toast = true;
+            Main_WarnUpdate(false, !!busy);
+        }
+    }
+
+    // Initialize About immediately. A manual check must not reset the app clock.
+    Main_checkVersion = function (skip) {
+        init(true);
+        latest = STR_UPDATE_LATEST;
+        updateLabels();
+        if (!skip && !Settings_value.update_background.defaultValue) ipk.check(checked);
+    };
+    Main_CheckUpdate = function (manual) {
+        if (manual) ipk.check(checked);
+    };
+    Main_UpdateDialogKeyFun = function (event) {
+        if (event.keyCode === KEY_ENTER && event.repeat) return event.stopPropagation();
+        key(event);
+    };
+    Main_UpdateDialogKeyEnter = function () {
+        if (Main_UpdateCursor || Main_isAboutDialogVisible() || !ipk.known) return enter();
+        if (ipk.required) return ipk.open();
+        Main_HideUpdateDialog();
+    };
+    // Upstream only registers pointer clicks in browser mode.
+    button.onclick = function () {
+        if (!Main_isUpdateDialogVisible()) return;
+        Main_UpdateCursor = 0;
+        Main_UpdateDialogSet();
+        Main_UpdateDialogKeyEnter();
+    };
+    ipk.showWarning = Main_PlayMainShowWarning;
+}
+
+function prepareHostedApp(stagedChannelDir, html) {
+    const dir = path.join(stagedChannelDir, 'githubio/js');
+    const raw = path.join(dir, 'main_uncompressed.js');
+    const bundle = path.join(dir, 'main.js');
+    const source = fs.existsSync(raw) ? fs.readFileSync(raw, 'utf8') : '';
+    const anchor = /\broot\.smartTwitchTV\s*=\s*smartTwitchTV\s*;/g;
+    const adapter = bindIpkUpdates.toString();
+    const names = new Set(['version', ...adapter.match(/\b(?:Main|Settings|KEY)_\w+/g)]);
+    const missing = [...names].find(name => (source.match(new RegExp('\\b(?:function|var)\\s+' + name + '\\b', 'g')) || []).length !== 1);
+    const hasDialog = html.includes('id="dialog_about_text"') && html.includes('id="update_dialog_upbutton"');
+    if ((source.match(anchor) || []).length !== 1 || missing || !hasDialog || !source.includes('version.changelog')) {
+        console.warn('::warning::IPK notifications disabled. Unexpected upstream ' + (missing || 'update interface') + '. Keeping original main.js.');
+    } else {
+        let code = source.replace(anchor, match => '(' + adapter + ')(root.Android && root.Android.webOSIPK);\n' + match);
+        // Older Pages workflows build both channels without installing dependencies.
+        let uglify;
+        try { uglify = require('uglify-js'); } catch (error) {
+            if (error.code !== 'MODULE_NOT_FOUND') throw error;
+        }
+        if (uglify) {
+            const result = uglify.minify(code, {compress: {arrows: false}, mangle: {toplevel: true, eval: true}});
+            if (result.error) throw result.error;
+            code = result.code;
+        }
+        fs.writeFileSync(bundle, code);
+    }
+    return createHash('sha256').update(fs.readFileSync(bundle)).digest('hex').slice(0, 12);
+}
+
 function buildArtifact(outputRoot, channel) {
     const stagedChannelDir = path.join(outputRoot, channel);
     const stagedBridgePath = path.join(stagedChannelDir, 'githubio', 'js', 'webosCompatBridge.js');
@@ -143,7 +240,15 @@ function buildArtifact(outputRoot, channel) {
     if (!mainScriptRegex.test(html)) {
         throw new Error('Cannot find main.js script tag in staged ' + channel + '/index.html');
     }
-    html = html.replace(mainScriptRegex, bridgeTag + '$&');
+    const bundleId = prepareHostedApp(stagedChannelDir, html);
+    // The Android compatibility version lives inside the upstream bundle's private scope.
+    const version = JSON.parse(fs.readFileSync(path.join(stagedChannelDir, 'githubio/version/version.json'), 'utf8'));
+    const androidVersion = version.VersionBase + '.' + version.publishVersionCode;
+    if (!/^\d+\.\d+\.\d+$/.test(androidVersion)) throw new Error('Invalid upstream Android version');
+    // The IPK minimum can change independently of the upstream WebTag.
+    const bridgeId = createHash('sha256').update(fs.readFileSync(stagedBridgePath)).digest('hex').slice(0, 12);
+    const bridgeTag = `<script id="sttv_bridge" data-android-version="${androidVersion}" src="githubio/js/webosCompatBridge.js?v=${bridgeId}"></script>`;
+    html = html.replace(mainScriptRegex, tag => bridgeTag + tag.replace(/main\.js(?:\?[^'"]*)?/, 'main.js?v=' + bundleId));
     fs.writeFileSync(stagedIndexPath, html);
 
     return {
