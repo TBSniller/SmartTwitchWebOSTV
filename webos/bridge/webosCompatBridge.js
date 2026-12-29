@@ -160,6 +160,7 @@
     var mainErrorCount = 0;
     var previewErrorCount = 0;
     var mainStallTimerId = 0;         // 8-second stall check timer for main player.
+    var mainRetryTimerId = 0;         // Pending reload after network retry backoff.
     var previewStallTimerId = 0;      // 7-second stall check timer for preview player.
     var reuseFeedSwitchTimerId = 0;   // Timer for ReuseFeedPlayer delayed switch.
     var sceneSafetyStopTimerId = 0;   // Deduped timer for delayed scene-leave cleanup.
@@ -167,13 +168,10 @@
     var mainLastCurrentTime = 0;      // Last sampled main currentTime (seconds).
     var mainHardReloadCount = 0;      // Number of hard reloads (mv.load) in current cooldown window.
     var mainLastHardReloadMs = 0;     // Wall-clock timestamp of most recent hard reload.
-    var mainDecoderJamRecoveryTimerId = 0; // Timer id for decoder-jam soft recovery follow-up.
-    var mainDecoderJamResumeTimerId = 0;
-    var mainDecoderJamRecoveryActive = false;
+    var mainDecoderRecovery = null;   // Playback baseline and timers for the current pause/play attempt.
 
     // --- Loading indicator state ---
     var mainLoadingSinceAt = 0;       // When main loader was first shown (for hysteresis).
-    var mainLoadingProbeAt = 0;       // Last timeupdate/progress probe timestamp (debounce).
 
     // --- Duration caches ---
     // Android: ExoPlayer provides duration directly. webOS: read from video.duration/seekable.
@@ -267,7 +265,7 @@
     var usherPlaylistCorsFailureSeen = false; // Session flag: if true, skip doomed browser XHR on usher playlist.
     // --- Loading indicator debounce ---
     // Loader show is delayed by DEBOUNCE_MS to prevent flicker on fast loads.
-    // Loader hide is always immediate (canplay/playing/loadeddata events).
+    // During a stall, wait for the media position to advance before hiding the loader.
     // Android: native loading overlay controlled by ExoPlayer state callbacks.
     var MAIN_LOADING_DEBOUNCE_MS = 450;    // Delay before showing main loader.
     var FEED_LOADING_DEBOUNCE_MS = 450;    // Delay before showing feed loader.
@@ -809,7 +807,7 @@
     // webOS:   CSS class toggle ('hide') on upstream DOM elements.
     //
     // Design: Show is debounced (450ms) to prevent flicker on fast loads.
-    //         Hide is always immediate (on canplay/playing/loadeddata).
+    //         Hide immediately on initial playback readiness.
     //         maybeAutoClearMainLoading provides hysteresis (minimum visible duration).
 
     // Low-level DOM toggle — adds/removes 'hide' class. Skips if already in target state.
@@ -883,27 +881,14 @@
     function isMainLoadingVisible() {
         return mainLoadingVisibleState;
     }
-    // Opportunistically hides the main loader if video is playing normally.
-    // Called from timeupdate (~4Hz) and progress events. Has internal debounce
-    // (250ms for timeupdate, 350ms for progress) and hysteresis (minVisibleMs
-    // ensures the loader stays visible for at least that long to avoid blink).
-    // Android: ExoPlayer state machine handles this natively.
-    function maybeAutoClearMainLoading(source, minVisibleMs) {
-        var now = Date.now();
-        if (source === 'timeupdate' && now - mainLoadingProbeAt < 250) return false;
-        if (source === 'progress' && now - mainLoadingProbeAt < 350) return false;
-        mainLoadingProbeAt = now;
-        if (!isMainLoadingVisible()) return false;
-        if (isBrowserFallbackVisible()) return false;
-        if (!isMainActive() || !mv || !hasVideoSource(mv)) return false;
-        if (mv.ended || mv.paused || mv.seeking || mv.readyState < 2) return false;
-        // Buffered data and HAVE_CURRENT_DATA do not prove that playback is advancing.
-        if (mainDecoderJamRecoveryActive || now - mainLastProgressWallMs >= STALL_PROGRESS_THRESHOLD_MS) return false;
-        var minMs = minVisibleMs > 0 ? minVisibleMs : 0;
-        if (minMs > 0 && mainLoadingSinceAt > 0 && now - mainLoadingSinceAt < minMs) return false;
+    // Only called when the media position changes. Downloads can continue on a frozen frame.
+    function maybeAutoClearMainLoading() {
+        if (!mainStallTimerId && !mainLoadingShowTimerId && !isMainLoadingVisible()) return;
+        if (mainDecoderRecovery || !isMainActive() || isBrowserFallbackVisible()) return;
+        if (mv.ended || mv.paused || mv.seeking || mv.readyState < 2) return;
+        if (mainLoadingSinceAt > 0 && Date.now() - mainLoadingSinceAt < 300) return;
         clearMainStallTimer();
         setMainLoading(false);
-        return true;
     }
     // Checks if a video element has an active source (src or currentSrc).
     function hasVideoSource(v) {
@@ -1286,50 +1271,40 @@
             tryPlay(mv);
             applyAudio();
         });
-        // canplay: enough data to start playing. Hide loader immediately.
-        mv.addEventListener('canplay', function () {
+        // A ready frame is sufficient at startup. After a stall, wait for timeupdate.
+        function onMainReady() {
+            if (mainStallTimerId || mainDecoderRecovery) return;
             mainErrorCount = 0;
-            clearMainStallTimer();
             markMainProgressBaseline();
             setMainLoading(false);
-        });
-        // playing: playback started or resumed. Hide loader immediately.
+        }
+        mv.addEventListener('loadeddata', onMainReady);
+        mv.addEventListener('canplay', onMainReady);
         mv.addEventListener('playing', function () {
             refreshMainChatLatency();
-            mainErrorCount = 0;
-            clearMainStallTimer();
-            markMainProgressBaseline();
-            setMainLoading(false);
+            onMainReady();
         });
         // pause: user paused or stream ended. Hide loader if not ended.
         mv.addEventListener('pause', function () {
             // The recovery's own pause must not cancel its resume or follow-up check.
-            if (mainDecoderJamRecoveryActive) return;
+            if (mainDecoderRecovery) return;
             clearMainStallTimer();
-            clearMainDecoderJamRecoveryTimer();
             if (!mv || mv.ended) return;
             setMainLoading(false);
         });
-        // loadeddata: first frame decoded. Hide loader immediately.
-        mv.addEventListener('loadeddata', function () {
-            mainErrorCount = 0;
-            clearMainStallTimer();
-            markMainProgressBaseline();
-            setMainLoading(false);
-        });
-        // timeupdate: fires ~4Hz during playback. Opportunistically hides loader.
+        // Some players emit timeupdate even when currentTime is unchanged.
         mv.addEventListener('timeupdate', function () {
-            mainErrorCount = 0;
-            var current = !isNaN(mv.currentTime) && isFinite(mv.currentTime) ? mv.currentTime : 0;
-            if (Math.abs(current - mainLastCurrentTime) > 0.01) {
+            var current = mv.currentTime;
+            if (!isFinite(current) || current < 0) return;
+            // Ad transitions can restart the timeline. Require forward movement after the reset.
+            if (mainDecoderRecovery && current < mainDecoderRecovery.startTime) mainDecoderRecovery.startTime = current;
+            if (current < mainLastCurrentTime) mainLastCurrentTime = current;
+            if (current > mainLastCurrentTime + 0.01) {
+                mainErrorCount = 0;
                 mainLastCurrentTime = current;
                 mainLastProgressWallMs = Date.now();
+                maybeAutoClearMainLoading();
             }
-            maybeAutoClearMainLoading('timeupdate', 300);
-        });
-        // progress: new data downloaded. Opportunistically hides loader.
-        mv.addEventListener('progress', function () {
-            maybeAutoClearMainLoading('progress', 600);
         });
         // seeking: user seeked. Request debounced loader show + schedule stall check.
         mv.addEventListener('seeking', function () {
@@ -1365,14 +1340,12 @@
         });
         // ended: playback finished. Notify upstream app.
         mv.addEventListener('ended', function () {
-            clearMainStallTimer();
-            clearMainDecoderJamRecoveryTimer();
+            cancelMainRecovery();
             call('Play_PannelEndStart', [ms.type, 0, 0]);
         });
         // error: playback error. Retry up to 2x, then escalate to upstream failure handler.
         mv.addEventListener('error', function () {
-            clearMainStallTimer();
-            clearMainDecoderJamRecoveryTimer();
+            cancelMainRecovery();
             setMainLoading(false);
             if (mv && mv.error && mv.error.code === 1) return;
             if (retryMainPlayback()) return;
@@ -1473,7 +1446,6 @@
         try { v.removeAttribute('src'); v.load(); } catch (e2) {}
         hide(v);
         if (v === mv) {
-            clearMainStallTimer();
             mainErrorCount = 0;
             resetMainRecoveryState();
             setMainLoading(false);
@@ -1881,7 +1853,7 @@
     // Android: ExoPlayer.seekTo(). webOS: video.currentTime = seconds.
     function seekMainToMs(positionMs) {
         if (!mv) return;
-        clearMainDecoderJamRecoveryTimer();
+        cancelMainRecovery();
         var timeline = getVideoTimelineState(mv);
         var jumpPosition = positionMs > 0 ? positionMs : 0;
         var duration = timeline.durationMs > 0 ? timeline.durationMs : getMainDurationMs();
@@ -1964,15 +1936,17 @@
         w.clearTimeout(previewStallTimerId);
         previewStallTimerId = 0;
     }
-    function clearMainDecoderJamRecoveryTimer() {
-        if (mainDecoderJamRecoveryTimerId) w.clearTimeout(mainDecoderJamRecoveryTimerId);
-        if (mainDecoderJamResumeTimerId) w.clearTimeout(mainDecoderJamResumeTimerId);
-        mainDecoderJamRecoveryTimerId = 0;
-        mainDecoderJamResumeTimerId = 0;
-        mainDecoderJamRecoveryActive = false;
+    function cancelMainRecovery() {
+        clearMainStallTimer();
+        if (mainRetryTimerId) w.clearTimeout(mainRetryTimerId);
+        mainRetryTimerId = 0;
+        if (!mainDecoderRecovery) return;
+        w.clearTimeout(mainDecoderRecovery.resumeTimerId);
+        w.clearTimeout(mainDecoderRecovery.checkTimerId);
+        mainDecoderRecovery = null;
     }
     function resetMainRecoveryState() {
-        clearMainDecoderJamRecoveryTimer();
+        cancelMainRecovery();
         mainLastProgressWallMs = Date.now();
         mainLastCurrentTime = 0;
         mainHardReloadCount = 0;
@@ -2017,37 +1991,32 @@
             ' errCount=' + mainErrorCount);
     }
     function attemptDecoderJamRecovery() {
-        if (!isMainActive() || !mv || mainDecoderJamRecoveryActive) return false;
+        if (!isMainActive() || !mv || mainDecoderRecovery) return false;
         if (isVideoPausedByUser(mv) || mv.ended) return false;
-        clearMainDecoderJamRecoveryTimer();
         requestMainLoadingShow();
         var video = mv;
         var source = video.src;
-        var startTime = !isNaN(video.currentTime) && isFinite(video.currentTime) ? video.currentTime : 0;
+        var recovery = {startTime: isFinite(video.currentTime) ? video.currentTime : 0, resumeTimerId: 0, checkTimerId: 0};
         function isCurrentRecovery() {
-            return mainDecoderJamRecoveryActive && mv === video && video.src === source && isMainActive() && !video.ended;
+            if (mainDecoderRecovery !== recovery) return false;
+            if (mv === video && video.src === source && isMainActive() && !video.ended) return true;
+            cancelMainRecovery();
+            return false;
         }
-        mainDecoderJamRecoveryActive = true;
+        mainDecoderRecovery = recovery;
         debugStallDecision('decoder_jam', 'soft_recovery_start');
         try { video.pause(); } catch (e) {}
-        mainDecoderJamResumeTimerId = w.setTimeout(function () {
-            mainDecoderJamResumeTimerId = 0;
-            if (!isCurrentRecovery()) {
-                clearMainDecoderJamRecoveryTimer();
-                return;
-            }
+        recovery.resumeTimerId = w.setTimeout(function () {
+            if (!isCurrentRecovery()) return;
             // A real play/pause command cancels recovery before reaching this callback.
             tryPlay(video);
             applyAudio();
         }, 100);
-        mainDecoderJamRecoveryTimerId = w.setTimeout(function () {
-            if (!isCurrentRecovery()) {
-                clearMainDecoderJamRecoveryTimer();
-                return;
-            }
+        recovery.checkTimerId = w.setTimeout(function () {
+            if (!isCurrentRecovery()) return;
             var current = !isNaN(video.currentTime) && isFinite(video.currentTime) ? video.currentTime : 0;
-            clearMainDecoderJamRecoveryTimer();
-            if (!video.paused && current > startTime + 0.1) {
+            cancelMainRecovery();
+            if (!video.paused && current > recovery.startTime + 0.1) {
                 markMainProgressBaseline();
                 setMainLoading(false);
                 clearMainLoadingShowTimer();
@@ -2078,11 +2047,12 @@
             return false;
         }
         if (mainErrorCount >= 2) return false;
-        clearMainDecoderJamRecoveryTimer();
+        cancelMainRecovery();
         mainErrorCount += 1;
         requestMainLoadingShow();
         if (ms.type === 2 || ms.type === 3) ms.resume = mtime();
-        w.setTimeout(function () {
+        mainRetryTimerId = w.setTimeout(function () {
+            mainRetryTimerId = 0;
             if (!isMainActive() || !mv) return;
             var loadNow = Date.now();
             if (mainLastHardReloadMs > 0 && loadNow - mainLastHardReloadMs > HARD_RELOAD_COOLDOWN_WINDOW_MS) {
@@ -2134,7 +2104,6 @@
         var ft = parseInt(failType, 10) || 1;
         var ec = parseInt(errorCode, 10) || 0;
         setMainLoading(false);
-        clearMainStallTimer();
         resetMainRecoveryState();
         // For live playback, prefer the live-clean path to avoid aggressive forced
         // end/start loops that can bounce back to the home screen on transient failures.
@@ -2147,7 +2116,8 @@
     }
     // Schedules an 8-second stall check for main player. If unresolved, retries or fails.
     function scheduleMainStallCheck() {
-        clearMainStallTimer();
+        if (mainStallTimerId || mainDecoderRecovery) return;
+        markMainProgressBaseline();
         mainStallTimerId = w.setTimeout(function () {
             mainStallTimerId = 0;
             var classification = classifyMainStall();
@@ -2168,12 +2138,10 @@
                 return;
             }
             if (classification === 'decoder_jam') {
-                if (maybeAutoClearMainLoading('stall_timer', 1000)) return;
                 if (attemptDecoderJamRecovery()) return;
                 handleMainPlaybackFailure(1, 0);
                 return;
             }
-            if (maybeAutoClearMainLoading('stall_timer', 1000)) return;
             if (retryMainPlayback()) return;
             handleMainPlaybackFailure(1, 0);
         }, 8000);
@@ -2332,7 +2300,6 @@
         clear(pv);
         resetPreviewState();
         resetVideoStatusCounters();
-        clearMainStallTimer();
         mainErrorCount = 0;
         resetMainRecoveryState();
         requestMainLoadingShow();
@@ -4262,7 +4229,7 @@
                 sameTarget: sameTarget
             });
             if (!tg || sameTarget) return;
-            clearMainDecoderJamRecoveryTimer();
+            cancelMainRecovery();
             ms.resume = ms.type === 2 || ms.type === 3 ? mtime() : 0;
             ms.uri = tg;
             mv.src = tg;
@@ -4574,12 +4541,9 @@
         };
         // IMPLEMENTED: Explicit play/pause control for both main and preview players.
         A.PlayPause = function (st) {
-            clearMainDecoderJamRecoveryTimer();
+            cancelMainRecovery();
             var shouldPlay = !!st;
-            if (!shouldPlay) {
-                clearMainStallTimer();
-                setMainLoading(false);
-            }
+            if (!shouldPlay) setMainLoading(false);
             var targets = [mv, pv];
             var i;
             for (i = 0; i < targets.length; i++) {
@@ -4592,7 +4556,7 @@
         // IMPLEMENTED: Toggles playback state based on main player pause flag and notifies upstream callback.
         A.PlayPauseChange = function () {
             if (!mv) return;
-            var nextPlaying = mainDecoderJamRecoveryActive ? false : mv.paused;
+            var nextPlaying = mainDecoderRecovery ? false : mv.paused;
             A.PlayPause(nextPlaying);
             call('Play_PlayPauseChange', [nextPlaying, ms.type || 1]);
         };
