@@ -1156,6 +1156,9 @@
             var now = Date.now();
             if (now - backAliasLastDispatchAt < 120) return;
             backAliasLastDispatchAt = now;
+            if (w.document.querySelector('#update_dialog:not(.hide), #dialog_about:not(.hide) #dialog_changelod_text:not(.hideimp)')) {
+                return dispatchUpdateBack();
+            }
             backAliasDispatching = true;
             var dispatchKey = getBackDispatchKey();
             dispatchBodyKey(dispatchKey, false);
@@ -3404,6 +3407,13 @@
         }
         return false;
     }
+    // Both views share one upstream window listener. A second Back would close the next view too.
+    function dispatchUpdateBack() {
+        var back = createSyntheticKeyEvent('keydown', BACK_DISPATCH_KEY);
+        if (!back) return;
+        backAliasDispatching = true;
+        try { w.dispatchEvent(back); } finally { backAliasDispatching = false; }
+    }
     // main.js keeps its update functions private. Reuse its dialog, navigation and changelog.
     function initIpkUpdates() {
         var dialog = w.document.getElementById('update_dialog');
@@ -3422,12 +3432,38 @@
         var installed = version ? version[1] : '';
         var checking = false;
         var showBadge = true;
+        var startupNotice = '1';
         var message = '';
         var title = 'SmartTwitchWebOSTV · IPK ';
         var change = w.document.createElement('div');
         change.textContent = 'webOS · Fixed a bug that hid chat after a few minutes of streaming.';
         function ipkName(value) {
             return dev ? value.replace(/^0\.0\./, 'dev-') : value;
+        }
+        function notifyOnce() {
+            // Main_checkVersion creates this element after the screen's key handlers are installed.
+            if (!startupNotice || startupNotice === '3' || !w.document.getElementById('about_runningtime')) return;
+            var blocker = w.document.querySelector('#welcome_dialog:not(.hide), #dialog_accessibility:not(.hide)');
+            if (blocker) {
+                observer.observe(blocker, {attributes: true, attributeFilter: ['class']});
+                return;
+            }
+            var mode = startupNotice;
+            startupNotice = null;
+            if (mode === '1' && !isTextInputActive()) {
+                // Use upstream's U shortcut so it owns focus, Back and the changelog.
+                var key = createSyntheticKeyEvent('keydown', 85);
+                if (key) w.document.body.dispatchEvent(key);
+                if (!dialog.classList.contains('hide')) return;
+            }
+            // Toast preference, or a startup screen without an update shortcut.
+            var toast = w.document.createElement('div');
+            toast.setAttribute('role', 'status');
+            toast.className = 'dialogs strokedeline';
+            toast.style.cssText = 'bottom:8vh;z-index:101;font-size:3vh;pointer-events:none';
+            toast.textContent = 'SmartTwitchWebOSTV · IPK ' + ipkName(minimum) + ' required';
+            w.document.body.appendChild(toast);
+            w.setTimeout(function () { if (toast.parentNode) toast.parentNode.removeChild(toast); }, 3000);
         }
         function render() {
             var update = installed && newerIpk(minimum, installed);
@@ -3447,7 +3483,10 @@
                 label.textContent = update ? 'IPK ' + ipkName(minimum) + ' required' : '';
                 label.style.color = '#FF2828';
             }
-            if (dialog.classList.contains('hide')) return;
+            if (dialog.classList.contains('hide')) {
+                if (update && showBadge) notifyOnce();
+                return;
+            }
             var status = message;
             if (checking) status = 'Checking IPK…';
             else if (!installed) status = 'Installed version unknown';
@@ -3481,14 +3520,7 @@
             event.preventDefault();
             if (checking || event.repeat) return;
             if (!installed) return check();
-            if (!newerIpk(minimum, installed)) {
-                // Close through the upstream window handler without forwarding Back to the underlying screen.
-                var back = createSyntheticKeyEvent('keydown', BACK_DISPATCH_KEY);
-                if (!back) return;
-                backAliasDispatching = true;
-                try { w.dispatchEvent(back); } finally { backAliasDispatching = false; }
-                return;
-            }
+            if (!newerIpk(minimum, installed)) return dispatchUpdateBack();
             var target = {id: 'org.webosbrew.hbchannel'};
             if (dev) target = {id: 'com.webos.app.browser', params: {target: 'https://github.com/TBSniller/SmartTwitchWebOSTV/releases/tag/' + ipkName(minimum)}};
             requestUpdateService('com.webos.applicationManager/launch', target, function (result) {
@@ -3505,12 +3537,16 @@
         if (changelog) observer.observe(changelog, {childList: true});
         new Observer(function () {
             if (dialog.classList.contains('hide')) return;
+            startupNotice = null;
             showBadge = true;
             check();
         }).observe(dialog, {attributes: true, attributeFilter: ['class']});
         w.addEventListener('keydown', activate, true);
         button.addEventListener('click', activate, true);
-        try { showBadge = w.localStorage.getItem('update_background') !== '2'; } catch (e) {}
+        try {
+            showBadge = w.localStorage.getItem('update_background') !== '2';
+            startupNotice = w.localStorage.getItem('update_show') || '1';
+        } catch (e) {}
         check();
     }
     function forceHideBrowserFallbackUi() {
