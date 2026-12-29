@@ -6,7 +6,6 @@ const releaseSourceDir = path.join(root, 'release');
 const bridgeSource = path.join(root, 'webos', 'bridge', 'webosCompatBridge.js');
 const defaultOutputRoot = path.join(root, '.tmp', 'hosted-release-artifact');
 const defaultChannel = 'release';
-const bridgeTag = '<script src="githubio/js/webosCompatBridge.js"></script>';
 const mainScriptRegex = /<script\b(?=[^>]*\bsrc\s*=\s*['"][^'"]*githubio\/js\/main\.js(?:\?[^'"]*)?['"])[^>]*>\s*<\/script>/i;
 const anyBridgeTagRegex = /<script\b(?=[^>]*\bsrc\s*=\s*['"][^'"]*webos(?:Hosted|Compat)Bridge\.js(?:\?[^'"]*)?['"])[^>]*>\s*<\/script>\s*/gi;
 const bridgeTagGlobalRegex = /<script\b(?=[^>]*\bsrc\s*=\s*['"][^'"]*githubio\/js\/webosCompatBridge\.js(?:\?[^'"]*)?['"])[^>]*>\s*<\/script>/gi;
@@ -143,6 +142,11 @@ function buildArtifact(outputRoot, channel) {
     if (!mainScriptRegex.test(html)) {
         throw new Error('Cannot find main.js script tag in staged ' + channel + '/index.html');
     }
+    // The Android compatibility version lives inside the upstream bundle's private scope.
+    const version = JSON.parse(fs.readFileSync(path.join(stagedChannelDir, 'githubio/version/version.json'), 'utf8'));
+    const androidVersion = version.VersionBase + '.' + version.publishVersionCode;
+    if (!/^\d+\.\d+\.\d+$/.test(androidVersion)) throw new Error('Invalid upstream Android version');
+    const bridgeTag = '<script id="sttv_bridge" data-android-version="' + androidVersion + '" src="githubio/js/webosCompatBridge.js"></script>';
     html = html.replace(mainScriptRegex, bridgeTag + '$&');
     fs.writeFileSync(stagedIndexPath, html);
 
