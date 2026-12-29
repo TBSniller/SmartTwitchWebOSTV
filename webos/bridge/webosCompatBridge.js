@@ -3428,9 +3428,11 @@
         }
         var target = {id: 'org.webosbrew.hbchannel'};
         if (dev) target = {id: 'com.webos.app.browser', params: {target: 'https://github.com/TBSniller/SmartTwitchWebOSTV/releases/tag/' + ipkName(minimum)}};
-        var checking = false;
+        var checking = false, launching = false;
+        var title = 'SmartTwitchWebOSTV · IPK ';
         var ipk = {
             change: {title: 'SmartTwitchWebOSTV', changes: ['Fixed a bug that hid chat after a few minutes of streaming.']},
+            title: title + ipkName(installed || '?'),
             action: dev ? 'GitHub' : 'Homebrew Channel',
             check: function (done) {
                 if (installed) return complete(done);
@@ -3446,19 +3448,21 @@
                     complete(done);
                 });
             },
-            open: function (warn) {
+            open: function () {
+                if (launching) return;
+                launching = true;
                 requestUpdateService('com.webos.applicationManager/launch', target, function (result) {
-                    if (!result) warn(dev ? target.params.target : 'Open Homebrew Channel manually', 5000);
+                    launching = false;
+                    if (!result) ipk.showWarning(dev ? target.params.target : 'Open Homebrew Channel manually', 5000);
                 });
             }
         };
         function complete(done) {
             ipk.known = !!installed;
             ipk.required = ipk.known && newerIpk(minimum, installed);
-            ipk.title = 'SmartTwitchWebOSTV · IPK ' + ipkName(installed || '?');
+            ipk.title = title + ipkName(installed || '?');
             ipk.notice = ipk.known ? 'IPK ' + ipkName(installed) + ' is compatible' : 'Installed version unknown';
             if (ipk.required) ipk.notice = 'IPK update available · ' + ipkName(installed) + ' → ' + ipkName(minimum);
-            ipk.change.title = ipk.required ? 'SmartTwitchWebOSTV' : 'SmartTwitchWebOSTV · ' + ipk.notice;
             done();
         }
         w.Android.webOSIPK = ipk;
@@ -4707,9 +4711,10 @@
         A.hasNotificationPermission = function () { return true; };
         // IMPLEMENTED (compat): Install source check returns true to satisfy Android guard paths.
         A.getInstallFromPLay = function () { return true; };
-        // NO-OP: Android shows native Toast message; webOS bridge leaves UI messaging to upstream JS.
+        // Use the app's own warning for its update toast preference.
         A.showToast = function (toast) {
-            void toast;
+            var ipk = A.webOSIPK;
+            if (ipk && ipk.required && typeof toast === 'string' && toast.indexOf(ipk.notice) === 0) ipk.showWarning(toast, 3000);
         };
         // NO-OP: Android writes extended logs to Logcat; webOS build intentionally suppresses bridge chatter.
         A.LongLog = function (log) {
