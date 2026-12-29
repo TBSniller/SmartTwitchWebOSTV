@@ -141,7 +141,7 @@
     var FORK_RELEASE_URL = FORK_BASE_URL + '/release/index.html';
     var FORK_VERSION_URL = FORK_BASE_URL + '/release/githubio/version/version.json';
     // Raise a channel's minimum only after publishing the required IPK.
-    var MIN_IPK_VERSION = {release: '1.1.0', dev: '0.0.7'};
+    var MIN_IPK_VERSION = {release: '1.1.1', dev: '0.0.7'};
     // --- Multi-stream warning state ---
     var multiWarnShown = false;       // Whether multi-stream rejection notice was shown.
     var secondaryWarnAt = 0;          // Timestamp of last secondary stream warning.
