@@ -78,14 +78,16 @@ Use this when upstream Android behavior changes may affect webOS bridge compatib
 
 ## 4) Sync Automation
 
-Workflow: `.github/workflows/sync-upstream-release.yml`
-- Triggers: manual, scheduled, and push to `dev/webos-wrapper-cleanup`.
-- Runs `npm run sync:upstream:release`.
-- Opens PR only when tracked sync outputs changed:
-  - `release/`
-  - `tools/upstream/state/smarttwitchtv-head.sha`
-  - `tools/upstream/state/smarttwitchtv-release-tree.sha`
-- Does not sync `.ai_context/android_upstream/` in CI.
+The [Sync Upstream Release workflow](../.github/workflows/sync-upstream-release.yml) runs daily at 03:17 UTC. For a manual run, select `master` in GitHub Actions to use the same workflow definition as the scheduled run.
+
+The workflow checks out `dev/publish-pages` and runs `npm run sync:upstream:release`. It opens or updates one PR from `chore/upstream-sync-dev` into `dev/publish-pages`. Only `release/` and the two SHA files listed in section 1 are included. An unchanged mirror creates no new PR. The Android context stays local.
+
+### Test and promote an upstream update
+
+1. Review the current upstream SHA and mirror diff. New syncs can update the open PR, so keep webOS fixes in separate PRs targeting `dev/publish-pages`.
+2. Merge the sync PR into `dev/publish-pages` and wait for **Deploy Pages** to finish. Pages builds `/dev/` from Dev and `/release/` from `master`.
+3. Fully restart the dev app on the TV. A hosted-only update works with the installed dev IPK. Test playback, chat, and the changed features.
+4. Open a release PR from `dev/publish-pages` into `master`. Verify its head matches the tested commit and repeat the TV checks if it changed. Merging this PR updates the stable hosted app. IPK releases use the separate [tag workflow](WEBOS_DEPLOYMENT.md#github-release-automation).
 
 ## Related Docs
 - Build/deploy/release operations: `docs/WEBOS_DEPLOYMENT.md`

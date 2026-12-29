@@ -14,14 +14,19 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: upstream-sync-dev
+  cancel-in-progress: false
+
 jobs:
   sync-release:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
+      - name: Check out the dev channel
         uses: actions/checkout@v4
         with:
+          ref: dev/publish-pages
           fetch-depth: 0
 
       - name: Setup Node
@@ -32,34 +37,16 @@ jobs:
       - name: Sync upstream release mirror
         run: npm run sync:upstream:release
 
-      - name: Detect tracked release changes
-        id: detect
+      - name: Read synced upstream revision
+        id: sync
         shell: bash
         run: |
           set -euo pipefail
-          if git diff --quiet -- release tools/upstream/state/smarttwitchtv-head.sha tools/upstream/state/smarttwitchtv-release-tree.sha; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "No tracked release changes detected."
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Tracked release changes detected."
-          fi
-
-          UPSTREAM_SHA="unknown"
-          if [[ -f tools/upstream/state/smarttwitchtv-head.sha ]]; then
-            VALUE="$(tr -d '\n\r' < tools/upstream/state/smarttwitchtv-head.sha)"
-            if [[ -n "$VALUE" ]]; then
-              UPSTREAM_SHA="$VALUE"
-            fi
-          fi
+          UPSTREAM_SHA="$(tr -d '\n\r' < tools/upstream/state/smarttwitchtv-head.sha)"
+          [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]
           echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
 
-      - name: Stop when upstream is unchanged
-        if: steps.detect.outputs.changed != 'true'
-        run: echo "No-op sync run complete."
-
       - name: Sanity checks
-        if: steps.detect.outputs.changed == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -72,16 +59,22 @@ jobs:
             exit 1
           fi
 
-      - name: Create sync pull request
-        if: steps.detect.outputs.changed == 'true'
+      # On an empty diff the action can clean up the previous sync branch.
+      - name: Update the dev sync pull request
         uses: peter-evans/create-pull-request@v6
         with:
-          commit-message: "chore(sync): upstream release ${{ steps.detect.outputs.upstream_sha }}"
-          title: "chore(sync): update upstream release to ${{ steps.detect.outputs.upstream_sha }}"
+          base: dev/publish-pages
+          branch: chore/upstream-sync-dev
+          add-paths: |
+            release/
+            tools/upstream/state/smarttwitchtv-head.sha
+            tools/upstream/state/smarttwitchtv-release-tree.sha
+          commit-message: "chore(sync): upstream release ${{ steps.sync.outputs.upstream_sha }}"
+          title: "chore(sync): update dev to upstream release ${{ steps.sync.outputs.upstream_sha }}"
           body: |
             Automated upstream sync from `fgl27/SmartTwitchTV`.
 
-            - Upstream SHA: `${{ steps.detect.outputs.upstream_sha }}`
+            - Upstream SHA: `${{ steps.sync.outputs.upstream_sha }}`
             - Synced via: `npm run sync:upstream:release`
             - Scope: `release/` + upstream state tracking files only
 
@@ -89,7 +82,9 @@ jobs:
             - Confirm `release/` changes are expected from upstream.
             - Verify tracked `release/` stays mirror-clean (no `webosCompatBridge.js` tag/file patches).
             - Confirm no watchdog/reload legacy code markers remain in `webos/bridge/webosCompatBridge.js`.
-          branch: chore/upstream-sync-${{ steps.detect.outputs.upstream_sha }}
+
+            After merging, wait for Deploy Pages and test the dev app on a TV.
+            Promote the tested revision to `master` in a separate release PR.
           delete-branch: true
           labels: |
             sync
